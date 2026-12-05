@@ -49,6 +49,10 @@
 //     worden opgeruimd terwijl ze nog open staan, verdwijnen zonder uitkomst.
 // 14. Tekenlimieten: max. 45 patronen tegelijk op de chart (≤ 10 lijnen per patroon = ≤ 450 lijnen);
 //     de oudste afgehandelde patronen worden eerst opgeruimd.
+// 15. Afgesteld op SWINGTRADING OP DE 4H-GRAFIEK. Standaardwaarden: pivots 5/5 (een swing is na 20 uur
+//     bevestigd), tolerantie 0.5×ATR, min. patroonhoogte 2.0×ATR (alleen formaties die een swing-trade
+//     waard zijn), max. 60 bars in vorming, timeout 120 bars na breakout, cup minimaal 30 bars breed.
+//     Staat de chart op een andere timeframe, dan verschijnt een waarschuwingslabel (uit te zetten).
 //
 //  STRUCTUUR: 1 inputs → 2 types/state/pivots → 3 hulpfuncties → 4 detectiefuncties (één per patroon)
 //             → 5 bevestiging (state machine) → 6 tekenen → 7 hoofdloop → 8 alerts → 9 tabel
@@ -71,13 +75,13 @@ leftBars    = input.int(5, "Pivot links (bars)", minval = 1, maxval = 50, group 
 rightBars   = input.int(5, "Pivot rechts (bars)", minval = 1, maxval = 50, group = GRP_PIV)
 atrLen      = input.int(14, "ATR-lengte", minval = 1, maxval = 200, group = GRP_PIV)
 tolMult     = input.float(0.5, "Tolerantie (× ATR)", minval = 0.05, maxval = 5.0, step = 0.05, group = GRP_PIV)
-minHMult    = input.float(1.5, "Min. patroonhoogte (× ATR)", minval = 0.1, maxval = 20.0, step = 0.1, group = GRP_PIV)
+minHMult    = input.float(2.0, "Min. patroonhoogte (× ATR)", minval = 0.1, maxval = 20.0, step = 0.1, group = GRP_PIV)
 minTouches  = input.int(4, "Min. raakpunten trendlijnpatronen (2 lijnen)", minval = 4, maxval = 6, group = GRP_PIV)
 maxPatBars  = input.int(300, "Max. patroonlengte (bars)", minval = 20, maxval = 900, group = GRP_PIV)
 
 brkBufMult  = input.float(0.1, "Breakout-buffer (× ATR)", minval = 0.0, maxval = 5.0, step = 0.05, group = GRP_CONF)
 maxFormBars = input.int(60, "Max. bars in vorming na laatste pivot", minval = 5, maxval = 500, group = GRP_CONF)
-maxTradeBars = input.int(150, "Max. bars na breakout (timeout)", minval = 5, maxval = 2000, group = GRP_CONF)
+maxTradeBars = input.int(120, "Max. bars na breakout (timeout)", minval = 5, maxval = 2000, group = GRP_CONF)
 useVolF     = input.bool(false, "Volumefilter: volume > SMA(volume,20) ×", inline = "vol", group = GRP_CONF)
 volMult     = input.float(1.2, "", minval = 0.1, maxval = 10.0, step = 0.1, inline = "vol", group = GRP_CONF)
 useTrendF   = input.bool(false, "Trendfilter: bullish boven / bearish onder EMA", inline = "ema", group = GRP_CONF)
@@ -88,7 +92,7 @@ poleMult    = input.float(3.0, "Min. vlaggenstok (× ATR)", minval = 0.5, maxval
 maxPoleBars = input.int(25, "Max. bars vlaggenstok", minval = 2, maxval = 200, group = GRP_FLAG)
 maxFlagBars = input.int(40, "Max. bars vlag / pennant", minval = 5, maxval = 300, group = GRP_FLAG)
 maxFlagRetr = input.float(0.5, "Max. retracement vlag (deel van stok)", minval = 0.1, maxval = 1.0, step = 0.05, group = GRP_FLAG)
-cupMinBars  = input.int(20, "Min. breedte cup (bars)", minval = 5, maxval = 500, group = GRP_FLAG)
+cupMinBars  = input.int(30, "Min. breedte cup (bars)", minval = 5, maxval = 500, group = GRP_FLAG)
 handleRetr  = input.float(0.5, "Max. retracement handle (deel van cup-diepte)", minval = 0.1, maxval = 1.0, step = 0.05, group = GRP_FLAG)
 
 enDT   = input.bool(true, "Double Top", group = GRP_REV)
@@ -121,6 +125,7 @@ colNeu      = input.color(#2962ff, "Neutraal", inline = "c2", group = GRP_VIS)
 colFail     = input.color(#9e9e9e, "Gefaald", inline = "c2", group = GRP_VIS)
 colStop     = input.color(#ff9800, "Stoploss-lijn", inline = "c3", group = GRP_VIS)
 showEma     = input.bool(false, "EMA (trendfilter) plotten", group = GRP_VIS)
+tfWarn      = input.bool(true, "Waarschuwing als timeframe niet 4H is", group = GRP_VIS)
 
 useDynAlert = input.bool(true, "Dynamische alert() bij breakout", group = GRP_ALR)
 
@@ -1166,6 +1171,14 @@ if barstate.isconfirmed
 
 plot(showEma ? emaVal : na, "EMA (trendfilter)", color = color.new(color.orange, 0), linewidth = 1)
 
+// Waarschuwing als de chart niet op 4H staat (de standaardinstellingen zijn daarop afgesteld)
+var label tfLbl = na
+if barstate.islast
+    label.delete(tfLbl)
+    tfLbl := na
+    if tfWarn and timeframe.period != "240"
+        tfLbl := label.new(bar_index, high, "Swing Pattern Scanner is afgesteld op 4H.\nHuidige timeframe: " + timeframe.period + " – pas zo nodig de inputs aan.", color = color.new(color.orange, 10), textcolor = color.black, style = label.style_label_lower_left, size = size.small)
+
 // ═══════════════════════════════════════════════════════════════════════════════════════════════
 // 8. ALERTS
 // ═══════════════════════════════════════════════════════════════════════════════════════════════
@@ -1300,7 +1313,8 @@ if showTable and barstate.islast and not na(statTbl)
 //     • Max. retracement handle ..... maximale diepte van de handle als deel van de cup-diepte.
 //  4/5. Patroon-toggles ............. elk patroon afzonderlijk aan/uit, per categorie gegroepeerd.
 //  6. Weergave ...................... omtrek, gefaalde patronen tonen, max. aantal patronen (tekenlimiet),
-//                                     labelgrootte, kleuren (bullish/bearish/neutraal/gefaald/stop), EMA-plot.
+//                                     labelgrootte, kleuren (bullish/bearish/neutraal/gefaald/stop), EMA-plot,
+//                                     waarschuwingslabel als de chart niet op 4H staat.
 //  7. Alerts ........................ dynamische alert() aan/uit. Voor de alertcondition-meldingen: maak
 //                                     een alert aan op deze indicator en kies het gewenste patroon.
 //                                     Kies voor beide types bij voorkeur "Once Per Bar Close".
@@ -1318,8 +1332,14 @@ if showTable and barstate.islast and not na(statTbl)
 //  • Snellere signalen: Pivot rechts verlagen (bijv. links 5 / rechts 2). Let op: hoe kleiner 'rechts',
 //                     hoe meer kleine swings en dus meer valse patronen.
 //  • Vlaggen: lagere Min. vlaggenstok (2×ATR) vindt meer vlaggen, hogere (4–5×ATR) alleen sterke impulsen.
-//  • Hogere timeframes (dag/week): 5/5 en tolerantie 0.5 werken meestal goed. Intraday (1–15 min):
-//    probeer 8/8, tolerantie 0.4 en een breakout-buffer van 0.2 om ruis te beperken.
+//  • 4H SWINGTRADING (standaard): pivots 5/5, tolerantie 0.5, min. hoogte 2.0, buffer 0.1.
+//    - Aandelen (± 2 bars van 4H per handelsdag): 60 bars in vorming ≈ 6 weken, timeout 120 bars ≈ 3 mnd.
+//    - Crypto/forex (6 bars per dag): verhoog "Max. bars in vorming" naar ± 120, "Max. patroonlengte"
+//      naar ± 600, de timeout naar ± 250 en de cup-breedte naar ± 60 bars.
+//    - Meer swings/patronen: pivots 4/4 of 3/3. Alleen grote swings: 8/8 met min. hoogte 2.5–3.
+//    - Aanrader voor swing: Trendfilter EMA 200 aan (alleen met de 4H-trend mee) en minimale score 50.
+//  • Andere timeframes: dag/week werkt met dezelfde waarden; intraday (1–15 min) liever 8/8,
+//    tolerantie 0.4 en breakout-buffer 0.2.
 //  • Gebruik de statistiekentabel om instellingen te vergelijken: verander één input tegelijk en kijk naar
 //    "% target vóór stop" en "Gem. resultaat (R)" over voldoende detecties (tientallen, niet een handvol).
 // ═══════════════════════════════════════════════════════════════════════════════════════════════
