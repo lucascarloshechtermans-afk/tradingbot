@@ -68,6 +68,19 @@
 //     • slimme trendfilter: continuation-patronen alleen met de EMA200-trend mee
 //     • R:R tot het measured-move-target ≥ 1.5 (anders niet de moeite)
 //     • niet te laat: de breakout-close mag max. 1.5×ATR voorbij het niveau liggen (geen achtervolgen)
+// 18. BACKTEST-KWALITEITSFILTER (standaard aan). Bepaald op 1096 breakouts van alle S&P 500-aandelen
+//     (2022–2026, daily): de filters zijn gekozen op 2022–2024 en getoetst op 2025–2026. Geen signaal bij:
+//     • bull flag / bullish pennant (bear flag / pennant)  → slechtste patronen in de test
+//     • close > 5% boven de EMA50  (te uitgerekt)       • RSI(14) > 62 bij de breakout (oververhit)
+//     • close > 0.45×ATR voorbij het breakoutniveau (laat instappen = slechtere risk/reward)
+//     Resultaat in de test (doel +10% vóór de stop, gemeten vanaf de breakout-close):
+//     zonder filter 1087 signalen, 43% haalt +10% vóór stop, gemiddeld +0.10R per trade;
+//     met filter     245 signalen, 46% haalt +10% vóór stop, gemiddeld +0.44R per trade
+//     (alleen 2025–2026, niet gebruikt om te kiezen: +0.15R → +0.31R).
+//     Eerlijk: het percentage dat +10% haalt stijgt nauwelijks; wat verbetert is de verhouding winst/
+//     verlies, omdat vooral uitgerekte, laat-ingestapte breakouts wegvallen. Ruim de helft van de
+//     signalen raakt nog steeds eerst de stop. Instappen op de retest i.p.v. de breakout-close was in
+//     dezelfde test SLECHTER (36% i.p.v. 43% haalt +10% vóór de stop).
 //
 //  STRUCTUUR: 1 inputs → 2 types/state/pivots → 3 hulpfuncties → 4 detectiefuncties (één per patroon)
 //             → 5 bevestiging (state machine) → 6 tekenen → 7 hoofdloop → 8 alerts → 9 tabel
@@ -107,6 +120,11 @@ dirMode     = input.string("Alleen bullish (long)", "Signaalrichting", options =
 brkLvlMode  = input.string("Neckline / trendlijn", "Breakout = daily close voorbij", options = ["Neckline / trendlijn", "Hoogste/laagste punt van het patroon"], tooltip = "Neckline / trendlijn: klassieke breakout. Hoogste punt: de dagslotkoers moet boven het HELE patroon sluiten (bearish: onder het laagste punt). Strenger, later en minder signalen.", group = GRP_CONF)
 minRR       = input.float(1.5, "Min. reward/risk (R:R) voor signaal", minval = 0.0, maxval = 10.0, step = 0.1, group = GRP_CONF)
 maxChase    = input.float(1.5, "Max. close voorbij breakoutniveau (× ATR)", minval = 0.1, maxval = 10.0, step = 0.1, tooltip = "Sluit de breakoutdag verder dan dit voorbij het niveau, dan is de instap te laat (slechte R:R) en komt er geen signaal.", group = GRP_CONF)
+useQF       = input.bool(true, "Backtest-kwaliteitsfilter (alleen sterke calls)", tooltip = "Gekozen op 1096 S&P 500-breakouts 2022–2024 en getoetst op 2025–2026: van +0.10R naar +0.44R gemiddeld per trade, met ~78% minder signalen. Zie uitleg bovenaan (punt 18).", group = GRP_CONF)
+qfNoFlag    = input.bool(true, "  Geen signaal bij flags / pennants", group = GRP_CONF)
+qfMaxEma50  = input.float(5.0, "  Max. % boven EMA50 bij breakout", minval = 0.0, maxval = 100.0, step = 0.5, group = GRP_CONF)
+qfMaxRsi    = input.float(62.0, "  Max. RSI(14) bij breakout", minval = 1.0, maxval = 100.0, step = 1.0, group = GRP_CONF)
+qfMaxChase  = input.float(0.45, "  Max. close voorbij niveau (× ATR)", minval = 0.05, maxval = 10.0, step = 0.05, group = GRP_CONF)
 
 poleMult    = input.float(3.0, "Min. vlaggenstok (× ATR)", minval = 0.5, maxval = 30.0, step = 0.5, group = GRP_FLAG)
 maxPoleBars = input.int(20, "Max. bars vlaggenstok", minval = 2, maxval = 200, group = GRP_FLAG)
@@ -297,6 +315,8 @@ var array<int>   sigStack = array.from(-1, 0, 0)       // [bar, aantal bull-labe
 atrVal = ta.atr(atrLen)
 volSma = ta.sma(volume, 20)
 emaVal = ta.ema(close, emaLen)
+ema50v = ta.ema(close, 50)                                  // kwaliteitsfilter: uitrekking t.o.v. EMA50
+rsiVal = ta.rsi(close, 14)                                  // kwaliteitsfilter: oververhitting
 ph     = ta.pivothigh(high, leftBars, rightBars)
 pl     = ta.pivotlow(low, leftBars, rightBars)
 
@@ -968,6 +988,8 @@ breakoutPattern(Pattern p, int bdir, float lvl, float trig, array<bool> fBull, a
         failPattern(p, "R:R te laag")
     else if chase > maxChase * atrVal
         failPattern(p, "te ver doorgeschoten")
+    else if useQF and ((qfNoFlag and (p.pid == ID_BUF or p.pid == ID_BUP or p.pid == ID_BEF or p.pid == ID_BEP)) or (not na(ema50v) and bdir * 100.0 * (close / ema50v - 1.0) > qfMaxEma50) or (not na(rsiVal) and (bdir == 1 ? rsiVal > qfMaxRsi : rsiVal < 100.0 - qfMaxRsi)) or chase > qfMaxChase * atrVal)
+        failPattern(p, "kwaliteitsfilter")
     else
         p.status := 1
         p.brkIdx := bar_index
@@ -1542,6 +1564,10 @@ if showTable and barstate.islast and not na(statTbl)
 //                                     patronen met signalen. Sig. = signalen, ✓/✗ = target/stop geraakt,
 //                                     Win% = target vóór stop, R:R = gemiddelde geplande R:R,
 //                                     Gem.R = gemiddeld resultaat in R (target = +R:R, stop = −1R).
+//  2b. Backtest-kwaliteitsfilter .... standaard aan; zet uit voor alle klassieke breakouts. Per regel aan
+//                                     te passen: flags/pennants uitsluiten, max. % boven EMA50 (5), max.
+//                                     RSI(14) (62), max. close voorbij het niveau (0.45×ATR). Afgekeurde
+//                                     breakouts blijven zichtbaar als "niet doorgebroken (kwaliteitsfilter)".
 //  9. Backtest: doel na breakout ..... meet per signaal of de koers het doel (standaard +10% vanaf de
 //                                     breakout-close, gemeten op de high) haalt ZONDER eerst de doorbroken
 //                                     lijn te retesten. Retest = een low na de breakoutdag die tot op
