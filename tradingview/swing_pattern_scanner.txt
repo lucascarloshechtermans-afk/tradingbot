@@ -1,0 +1,1325 @@
+//@version=6
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+//  SWING PATTERN SCANNER  —  Pine Script v6
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+//  Herkent 18 klassieke chartpatronen op basis van bevestigde swing-pivots, volgt elk patroon
+//  door de levenscyclus  "in vorming" → "breakout bevestigd" → "target geraakt" / "gefaald",
+//  tekent necklines/trendlijnen/targets/stops, vuurt alerts af en houdt echte statistieken bij.
+//
+//  GENOMEN ONTWERPBESLISSINGEN
+//  ───────────────────────────
+//  1. Pivots: ta.pivothigh/ta.pivotlow (links/rechts, standaard 5/5). Pivots worden opgeslagen als
+//     een ZIGZAG: highs en lows wisselen elkaar altijd af. Komt er een nieuwe pivot van hetzelfde
+//     type, dan vervangt de extremere de vorige. Er worden maximaal 30 pivots bewaard.
+//  2. Geen repaint: alle logica (pivots, detectie, breakout, target/stop) draait alleen op
+//     bevestigde bars (barstate.isconfirmed). Een pivot is pas bekend 'rechts' bars na de top/bodem;
+//     tekeningen verschijnen dus pas op het moment van bevestiging (ze worden wel terug in de tijd
+//     getekend vanaf de pivots, maar veranderen achteraf niet meer van uitkomst).
+//  3. Toleranties zijn relatief aan ATR(14): tol = ATR × "Tolerantie". "Gelijke" toppen/bodems
+//     liggen binnen tol van elkaar; "vlakke" lijnen veranderen over de patroonduur minder dan tol;
+//     een close is "duidelijk door een lijn" als hij meer dan tol voorbij de lijn sluit.
+//  4. Trendlijnen (wedges/triangles/rectangle) worden gefit door de laatste 3 highs resp. 3 lows uit
+//     de laatste 6 zigzagpunten (lijn door de buitenste twee, middelste moet binnen tol liggen =
+//     3 raakpunten). Lukt dat niet, dan door de laatste 2 pivots (2 raakpunten).
+//  5. Prioriteit bij overlap: Triple Top/Bottom gaat voor Double Top/Bottom; Pennant gaat voor Flag;
+//     als een vlag/pennant gevonden is worden triangles/wedges/rectangle op die pivot overgeslagen.
+//  6. Per patroontype is er maximaal één patroon tegelijk "in vorming". Een nieuwere detectie die
+//     overlapt met de oude is dezelfde formatie die doorgroeit (vervangt, telt niet opnieuw);
+//     een niet-overlappende nieuwe detectie laat de oude falen met reden "vervangen".
+//  7. Invalidatie vóór breakout: het patroon faalt als de prijs voorbij het laatste extreem van het
+//     patroon gaat (= het stopniveau): voor bearish patronen high > stop, voor bullish low < stop.
+//     Bij triangles/wedges faalt het patroon ook bij een close door de tegenoverliggende lijn.
+//     Neutrale patronen (Symmetrical Triangle, Rectangle) kiezen hun richting bij de breakout.
+//  8. Een patroon "in vorming" verloopt na "Max. bars in vorming" bars na de laatste pivot,
+//     of bij de apex (convergerende patronen). Dat telt als "gefaald: verlopen".
+//  9. Breakout = close voorbij neckline/trendlijn + ATR-buffer. Filters (volume/EMA) en de minimale
+//     score worden op de breakout-bar getoetst; zakt het patroon daarvoor, dan "gefaald: filter/score".
+// 10. Target = measured move vanaf het breakoutniveau: hoogte patroon (necklinepatronen, triangles,
+//     wedges, rectangle, cup) of lengte van de vlaggenstok (flags/pennants).
+//     Stop = laatste extreem van het patroon (rechterschouder, laatste top/bodem, handle, vlag-extreem).
+// 11. Na de breakout: raakt dezelfde bar zowel target als stop, dan telt dat (conservatief) als stop.
+//     Geen uitkomst binnen "Max. bars na breakout" → "verlopen na breakout" (telt niet mee in
+//     target-%, wel als breakout).
+// 12. Kwaliteitsscore 0–100 = symmetrie (max 35) + raakpunten (max 25) + volume (max 20) + duur (max 20).
+//     Vóór de breakout is het volumedeel 0 (voorlopige score); op de breakout-bar wordt het volume-
+//     deel berekend (volume / SMA(volume,20); zonder volumedata neutraal 10 punten).
+//     Patronen die zelfs met 20 volumepunten de minimale score niet halen, worden niet getoond.
+// 13. Statistieken worden alleen berekend uit patronen die op deze chart echt een breakout hadden
+//     en daarna target of stop raakten. Niets wordt geschat. Patronen die door de tekenlimiet
+//     worden opgeruimd terwijl ze nog open staan, verdwijnen zonder uitkomst.
+// 14. Tekenlimieten: max. 45 patronen tegelijk op de chart (≤ 10 lijnen per patroon = ≤ 450 lijnen);
+//     de oudste afgehandelde patronen worden eerst opgeruimd.
+//
+//  STRUCTUUR: 1 inputs → 2 types/state/pivots → 3 hulpfuncties → 4 detectiefuncties (één per patroon)
+//             → 5 bevestiging (state machine) → 6 tekenen → 7 hoofdloop → 8 alerts → 9 tabel
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+indicator("Swing Pattern Scanner", shorttitle = "SPS", overlay = true, max_lines_count = 500, max_labels_count = 500, max_boxes_count = 500, max_bars_back = 1000)
+
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+// 1. INPUTS
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+GRP_PIV  = "1. Pivots & toleranties"
+GRP_CONF = "2. Bevestiging & filters"
+GRP_FLAG = "3. Vlaggen, pennants & cup"
+GRP_REV  = "4. Reversal-patronen"
+GRP_CONT = "5. Continuation-patronen"
+GRP_VIS  = "6. Weergave"
+GRP_ALR  = "7. Alerts"
+GRP_TBL  = "8. Statistieken"
+
+leftBars    = input.int(5, "Pivot links (bars)", minval = 1, maxval = 50, group = GRP_PIV)
+rightBars   = input.int(5, "Pivot rechts (bars)", minval = 1, maxval = 50, group = GRP_PIV)
+atrLen      = input.int(14, "ATR-lengte", minval = 1, maxval = 200, group = GRP_PIV)
+tolMult     = input.float(0.5, "Tolerantie (× ATR)", minval = 0.05, maxval = 5.0, step = 0.05, group = GRP_PIV)
+minHMult    = input.float(1.5, "Min. patroonhoogte (× ATR)", minval = 0.1, maxval = 20.0, step = 0.1, group = GRP_PIV)
+minTouches  = input.int(4, "Min. raakpunten trendlijnpatronen (2 lijnen)", minval = 4, maxval = 6, group = GRP_PIV)
+maxPatBars  = input.int(300, "Max. patroonlengte (bars)", minval = 20, maxval = 900, group = GRP_PIV)
+
+brkBufMult  = input.float(0.1, "Breakout-buffer (× ATR)", minval = 0.0, maxval = 5.0, step = 0.05, group = GRP_CONF)
+maxFormBars = input.int(60, "Max. bars in vorming na laatste pivot", minval = 5, maxval = 500, group = GRP_CONF)
+maxTradeBars = input.int(150, "Max. bars na breakout (timeout)", minval = 5, maxval = 2000, group = GRP_CONF)
+useVolF     = input.bool(false, "Volumefilter: volume > SMA(volume,20) ×", inline = "vol", group = GRP_CONF)
+volMult     = input.float(1.2, "", minval = 0.1, maxval = 10.0, step = 0.1, inline = "vol", group = GRP_CONF)
+useTrendF   = input.bool(false, "Trendfilter: bullish boven / bearish onder EMA", inline = "ema", group = GRP_CONF)
+emaLen      = input.int(200, "", minval = 1, maxval = 1000, inline = "ema", group = GRP_CONF)
+minScore    = input.int(40, "Minimale kwaliteitsscore (0–100)", minval = 0, maxval = 100, group = GRP_CONF)
+
+poleMult    = input.float(3.0, "Min. vlaggenstok (× ATR)", minval = 0.5, maxval = 30.0, step = 0.5, group = GRP_FLAG)
+maxPoleBars = input.int(25, "Max. bars vlaggenstok", minval = 2, maxval = 200, group = GRP_FLAG)
+maxFlagBars = input.int(40, "Max. bars vlag / pennant", minval = 5, maxval = 300, group = GRP_FLAG)
+maxFlagRetr = input.float(0.5, "Max. retracement vlag (deel van stok)", minval = 0.1, maxval = 1.0, step = 0.05, group = GRP_FLAG)
+cupMinBars  = input.int(20, "Min. breedte cup (bars)", minval = 5, maxval = 500, group = GRP_FLAG)
+handleRetr  = input.float(0.5, "Max. retracement handle (deel van cup-diepte)", minval = 0.1, maxval = 1.0, step = 0.05, group = GRP_FLAG)
+
+enDT   = input.bool(true, "Double Top", group = GRP_REV)
+enDB   = input.bool(true, "Double Bottom", group = GRP_REV)
+enTT   = input.bool(true, "Triple Top", group = GRP_REV)
+enTB   = input.bool(true, "Triple Bottom", group = GRP_REV)
+enHS   = input.bool(true, "Head & Shoulders", group = GRP_REV)
+enIHS  = input.bool(true, "Inverse Head & Shoulders", group = GRP_REV)
+enRW   = input.bool(true, "Rising Wedge", group = GRP_REV)
+enFW   = input.bool(true, "Falling Wedge", group = GRP_REV)
+
+enAT   = input.bool(true, "Ascending Triangle", group = GRP_CONT)
+enDTr  = input.bool(true, "Descending Triangle", group = GRP_CONT)
+enST   = input.bool(true, "Symmetrical Triangle", group = GRP_CONT)
+enBuF  = input.bool(true, "Bull Flag", group = GRP_CONT)
+enBeF  = input.bool(true, "Bear Flag", group = GRP_CONT)
+enBuP  = input.bool(true, "Bullish Pennant", group = GRP_CONT)
+enBeP  = input.bool(true, "Bearish Pennant", group = GRP_CONT)
+enRect = input.bool(true, "Rectangle (bullish & bearish breakout)", group = GRP_CONT)
+enCup  = input.bool(true, "Cup & Handle", group = GRP_CONT)
+enICup = input.bool(true, "Inverse Cup & Handle", group = GRP_CONT)
+
+showOutline = input.bool(true, "Patroonomtrek (zigzag) tekenen", group = GRP_VIS)
+showFailed  = input.bool(true, "Gefaalde patronen tonen (grijs)", group = GRP_VIS)
+maxDrawn    = input.int(40, "Max. getekende patronen", minval = 5, maxval = 45, group = GRP_VIS)
+lblSizeStr  = input.string("small", "Labelgrootte", options = ["tiny", "small", "normal"], group = GRP_VIS)
+colBull     = input.color(#26a69a, "Bullish", inline = "c1", group = GRP_VIS)
+colBear     = input.color(#ef5350, "Bearish", inline = "c1", group = GRP_VIS)
+colNeu      = input.color(#2962ff, "Neutraal", inline = "c2", group = GRP_VIS)
+colFail     = input.color(#9e9e9e, "Gefaald", inline = "c2", group = GRP_VIS)
+colStop     = input.color(#ff9800, "Stoploss-lijn", inline = "c3", group = GRP_VIS)
+showEma     = input.bool(false, "EMA (trendfilter) plotten", group = GRP_VIS)
+
+useDynAlert = input.bool(true, "Dynamische alert() bij breakout", group = GRP_ALR)
+
+showTable   = input.bool(true, "Statistiekentabel tonen", group = GRP_TBL)
+tblPosStr   = input.string("Rechtsonder", "Positie tabel", options = ["Rechtsboven", "Rechtsonder", "Linksboven", "Linksonder"], group = GRP_TBL)
+
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+// 2. TYPES, STATE & PIVOTS
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+N_PAT   = 18
+MAX_PIV = 30
+BUF_MAX = 1000
+
+// Patroon-ID's (index in alle statistiek-arrays)
+ID_DT   = 0
+ID_DB   = 1
+ID_TT   = 2
+ID_TB   = 3
+ID_HS   = 4
+ID_IHS  = 5
+ID_RW   = 6
+ID_FW   = 7
+ID_AT   = 8
+ID_DTR  = 9
+ID_ST   = 10
+ID_BUF  = 11
+ID_BEF  = 12
+ID_BUP  = 13
+ID_BEP  = 14
+ID_RECT = 15
+ID_CUP  = 16
+ID_ICUP = 17
+
+// Eén swing-pivot (dir: 1 = swing high, -1 = swing low)
+type Pivot
+    float price
+    int   idx
+    int   dir
+
+// Een gefitte trendlijn y = y1 + slope × (x − x1)
+type TLine
+    int   x1      = 0
+    float y1      = na
+    float slope   = 0.0
+    int   touches = 0
+    float resid   = 0.0
+    bool  ok      = false
+
+// Geometrie van twee trendlijnen (boven/onder) over de laatste zigzagpunten
+type TLGeo
+    bool  ok       = false
+    TLine up
+    TLine lo
+    int   startIdx = 0
+    int   endIdx   = 0
+    float dU       = 0.0
+    float dL       = 0.0
+    float wStart   = 0.0
+    float wEnd     = 0.0
+    int   touches  = 0
+    float fit      = 0.0
+    float lastHigh = na
+    float lastLow  = na
+
+// Een gedetecteerd patroon met status, niveaus en tekeningen
+// status: 0 in vorming | 1 breakout bevestigd | 2 target geraakt | 3 gefaald (stop) | 4 gefaald vóór breakout | 5 verlopen na breakout
+type Pattern
+    int          pid
+    int          dir
+    int          status      = 0
+    string       reason      = ""
+    float        baseScore   = 0.0
+    float        score       = 0.0
+    bool         hasU        = false
+    int          ux1         = 0
+    float        uy1         = 0.0
+    float        uSlope      = 0.0
+    bool         hasL        = false
+    int          lx1         = 0
+    float        ly1         = 0.0
+    float        lSlope      = 0.0
+    bool         failOpp     = false
+    float        height      = 0.0
+    float        stopBull    = na
+    float        stopBear    = na
+    int          startIdx    = 0
+    int          lastIdx     = 0
+    int          expireIdx   = 0
+    int          touches     = 2
+    int          brkIdx      = na
+    float        entry       = na
+    float        tgt         = na
+    float        stp         = na
+    float        rr          = na
+    bool         gone        = false
+    int          drawnStatus = -1
+    array<int>   px
+    array<float> py
+    array<line>  outline
+    line         uLn
+    line         lLn
+    line         tLn
+    line         sLn
+    label        lbl
+
+var array<string> PAT_NAMES = array.from("Double Top", "Double Bottom", "Triple Top", "Triple Bottom", "Head & Shoulders", "Inverse H&S", "Rising Wedge", "Falling Wedge", "Ascending Triangle", "Descending Triangle", "Symmetrical Triangle", "Bull Flag", "Bear Flag", "Bullish Pennant", "Bearish Pennant", "Rectangle", "Cup & Handle", "Inverse Cup & Handle")
+
+var array<Pivot>   zz    = array.new<Pivot>()      // zigzag van bevestigde pivots (oud → nieuw)
+var array<Pattern> pats  = array.new<Pattern>()    // actieve + recent afgehandelde patronen
+var array<float>   cBuf  = array.new<float>()      // eigen close-buffer (geen max_bars_back-problemen)
+var int            cLast = -1                      // bar_index van de laatste close in cBuf
+
+// Statistieken per patroon
+var array<int>   stDet   = array.new<int>(N_PAT, 0)
+var array<int>   stBrk   = array.new<int>(N_PAT, 0)
+var array<int>   stWin   = array.new<int>(N_PAT, 0)
+var array<int>   stLoss  = array.new<int>(N_PAT, 0)
+var array<float> stSumRR = array.new<float>(N_PAT, 0.0)
+var array<float> stSumR  = array.new<float>(N_PAT, 0.0)
+
+// Series die elke bar berekend moeten worden (globaal, nooit conditioneel)
+atrVal = ta.atr(atrLen)
+volSma = ta.sma(volume, 20)
+emaVal = ta.ema(close, emaLen)
+ph     = ta.pivothigh(high, leftBars, rightBars)
+pl     = ta.pivotlow(low, leftBars, rightBars)
+
+lblSz  = lblSizeStr == "tiny" ? size.tiny : lblSizeStr == "normal" ? size.normal : size.small
+tblPos = tblPosStr == "Rechtsboven" ? position.top_right : tblPosStr == "Linksboven" ? position.top_left : tblPosStr == "Linksonder" ? position.bottom_left : position.bottom_right
+
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+// 3. HULPFUNCTIES
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+clamp01(float v) =>
+    math.max(0.0, math.min(1.0, v))
+
+lineVal(int x1, float y1, float slope, int x) =>
+    y1 + slope * (x - x1)
+
+// k = 0 is de nieuwste pivot
+zzAt(array<Pivot> zzArr, int k) =>
+    zzArr.get(zzArr.size() - 1 - k)
+
+// Close op bar_index b uit de eigen buffer (na als buiten bereik)
+closeAt(int b) =>
+    int off = cLast - b
+    float r = na
+    if off >= 0 and off < cBuf.size()
+        r := cBuf.get(cBuf.size() - 1 - off)
+    r
+
+// Voeg een pivot toe aan de zigzag. Zelfde type als de vorige → alleen vervangen als extremer.
+addPivot(array<Pivot> zzArr, float price, int idx, int d) =>
+    bool changed = false
+    if zzArr.size() > 0 and zzArr.get(zzArr.size() - 1).dir == d
+        Pivot lastP = zzArr.get(zzArr.size() - 1)
+        if (d == 1 and price > lastP.price) or (d == -1 and price < lastP.price)
+            lastP.price := price
+            lastP.idx := idx
+            changed := true
+    else
+        zzArr.push(Pivot.new(price, idx, d))
+        if zzArr.size() > MAX_PIV
+            zzArr.shift()
+        changed := true
+    changed
+
+// Controleer dat geen enkele close tussen fromX en toX duidelijk (meer dan tol) door de lijn sloot.
+// side = 1: bovenlijn (closes mogen er niet boven), side = -1: onderlijn (closes mogen er niet onder).
+isClean(int x1, float y1, float slope, int fromX, int toX, int side, float tol) =>
+    bool ok = true
+    if toX - fromX > BUF_MAX - 2
+        ok := false
+    else if fromX <= toX
+        for b = fromX to toX
+            float c = closeAt(b)
+            if na(c)
+                ok := false
+                break
+            float v = lineVal(x1, y1, slope, b)
+            if side == 1 and c > v + tol
+                ok := false
+                break
+            if side == -1 and c < v - tol
+                ok := false
+                break
+    ok
+
+// Scoredelen
+touchPts(int t) =>
+    25.0 * clamp01((t - 2) / 4.0)
+
+durPts(int len, int lo, int hi) =>
+    float r = 20.0
+    if len < lo
+        r := 20.0 * len / lo
+    else if len > hi
+        r := 20.0 * math.max(0.0, 1.0 - float(len - hi) / hi)
+    r
+
+newPattern(int pid, int dir, int startIdx, int lastIdx, float sym, int touches, int durLo, int durHi) =>
+    Pattern p = Pattern.new(pid = pid, dir = dir, startIdx = startIdx, lastIdx = lastIdx, touches = touches)
+    p.px := array.new<int>()
+    p.py := array.new<float>()
+    p.outline := array.new<line>()
+    p.baseScore := math.min(100.0, 35.0 * clamp01(sym) + touchPts(touches) + durPts(lastIdx - startIdx, durLo, durHi))
+    p.score := p.baseScore
+    p.expireIdx := lastIdx + maxFormBars
+    p
+
+addPt(Pattern p, int x, float y) =>
+    p.px.push(x)
+    p.py.push(y)
+    p
+
+// side = 1 → bovenlijn, side = -1 → onderlijn
+setSideLine(Pattern p, int side, int x1, float y1, float slope) =>
+    if side == 1
+        p.hasU := true
+        p.ux1 := x1
+        p.uy1 := y1
+        p.uSlope := slope
+    else
+        p.hasL := true
+        p.lx1 := x1
+        p.ly1 := y1
+        p.lSlope := slope
+    p
+
+// Stop/invalidatieniveau aan de juiste kant zetten
+setStopLvl(Pattern p, float lvl) =>
+    if p.dir == 1
+        p.stopBull := lvl
+    else
+        p.stopBear := lvl
+    p
+
+// Alle zigzagpunten vanaf fromIdx als omtrekpunten toevoegen
+addZZPts(Pattern p, array<Pivot> zzArr, int fromIdx) =>
+    for j = 0 to zzArr.size() - 1
+        Pivot pv = zzArr.get(j)
+        if pv.idx >= fromIdx
+            addPt(p, pv.idx, pv.price)
+    p
+
+// Pivots van één kant (d) uit de laatste n zigzagpunten, oud → nieuw
+sidePivots(array<Pivot> zzArr, int d, int n) =>
+    array<Pivot> out = array.new<Pivot>()
+    int m = math.min(n, zzArr.size())
+    if m > 0
+        for k = m - 1 to 0
+            Pivot pv = zzAt(zzArr, k)
+            if pv.dir == d
+                out.push(pv)
+    out
+
+// Trendlijn door 3 pivots (buitenste twee, middelste binnen tol), anders door de laatste 2
+fitLine(array<Pivot> pts, float tol) =>
+    TLine t = TLine.new()
+    int n = pts.size()
+    if n >= 3
+        Pivot a = pts.get(n - 3)
+        Pivot b = pts.get(n - 2)
+        Pivot c = pts.get(n - 1)
+        if c.idx > a.idx
+            float sl = (c.price - a.price) / (c.idx - a.idx)
+            float r = math.abs(b.price - lineVal(a.idx, a.price, sl, b.idx))
+            if r <= tol
+                t := TLine.new(a.idx, a.price, sl, 3, r, true)
+    if not t.ok and n >= 2
+        Pivot b2 = pts.get(n - 2)
+        Pivot c2 = pts.get(n - 1)
+        if c2.idx > b2.idx
+            t := TLine.new(b2.idx, b2.price, (c2.price - b2.price) / (c2.idx - b2.idx), 2, 0.0, true)
+    t
+
+// Bovenste en onderste trendlijn over de laatste 6 zigzagpunten fitten en meten
+analyzeTL(array<Pivot> zzArr) =>
+    TLGeo g = TLGeo.new()
+    if zzArr.size() >= 4
+        float tol = atrVal * tolMult
+        array<Pivot> hs = sidePivots(zzArr, 1, 6)
+        array<Pivot> ls = sidePivots(zzArr, -1, 6)
+        if hs.size() >= 2 and ls.size() >= 2
+            TLine u = fitLine(hs, tol)
+            TLine w = fitLine(ls, tol)
+            if u.ok and w.ok
+                int st = math.min(u.x1, w.x1)
+                int en = zzAt(zzArr, 0).idx
+                int sp = en - st
+                if sp > 0 and sp <= maxPatBars
+                    float ws = lineVal(u.x1, u.y1, u.slope, st) - lineVal(w.x1, w.y1, w.slope, st)
+                    float we = lineVal(u.x1, u.y1, u.slope, en) - lineVal(w.x1, w.y1, w.slope, en)
+                    if ws > 0 and we > 0
+                        if isClean(u.x1, u.y1, u.slope, u.x1, en, 1, tol) and isClean(w.x1, w.y1, w.slope, w.x1, en, -1, tol)
+                            g.ok := true
+                            g.up := u
+                            g.lo := w
+                            g.startIdx := st
+                            g.endIdx := en
+                            g.dU := u.slope * sp
+                            g.dL := w.slope * sp
+                            g.wStart := ws
+                            g.wEnd := we
+                            g.touches := u.touches + w.touches
+                            g.fit := 1.0 - (u.resid + w.resid) / (2.0 * tol)
+                            g.lastHigh := hs.get(hs.size() - 1).price
+                            g.lastLow := ls.get(ls.size() - 1).price
+    g
+
+// Patroon opbouwen uit trendlijngeometrie
+makeTL(TLGeo g, array<Pivot> zzArr, int pid, int dir, bool converging) =>
+    Pattern p = newPattern(pid, dir, g.startIdx, g.endIdx, g.fit, g.touches, 15, 150)
+    setSideLine(p, 1, g.up.x1, g.up.y1, g.up.slope)
+    setSideLine(p, -1, g.lo.x1, g.lo.y1, g.lo.slope)
+    p.height := g.wStart
+    p.failOpp := dir != 0
+    if dir >= 0
+        p.stopBull := g.lastLow
+    if dir <= 0
+        p.stopBear := g.lastHigh
+    float conv = g.lo.slope - g.up.slope
+    if converging and conv > 0
+        float apexOff = g.wStart / conv
+        if apexOff < 5000
+            p.expireIdx := math.min(p.expireIdx, g.startIdx + math.round(apexOff))
+    addZZPts(p, zzArr, g.startIdx)
+    p
+
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+// 4. DETECTIEFUNCTIES
+//    De kernfuncties werken in "q-ruimte": q = sg × prijs. Met sg = 1 is het een top-patroon,
+//    met sg = −1 wordt exact dezelfde regel gespiegeld voor het bodem-patroon.
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+
+// Kern Double Top/Bottom. Punten: v0 (aanloop) – e1 (extreem 1) – v (dal/top) – e2 (extreem 2, nieuwste)
+// Regels: |e1 − e2| ≤ tol; afstand extremen ↔ v ≥ min. hoogte; aanloop v0 ligt voorbij v (trend vooraf);
+// neckline = horizontaal op v; stop = extremer van e1/e2; target = neckline ∓ (gem. extreem − neckline).
+coreDouble(array<Pivot> zzArr, int sg, int pid) =>
+    Pattern res = na
+    if zzArr.size() >= 4 and zzAt(zzArr, 0).dir == sg
+        float tol = atrVal * tolMult
+        Pivot e2 = zzAt(zzArr, 0)
+        Pivot v  = zzAt(zzArr, 1)
+        Pivot e1 = zzAt(zzArr, 2)
+        Pivot v0 = zzAt(zzArr, 3)
+        float q1 = sg * e1.price
+        float q2 = sg * e2.price
+        float qv = sg * v.price
+        float qv0 = sg * v0.price
+        float diff = math.abs(q1 - q2)
+        float depth = math.min(q1, q2) - qv
+        int len = e2.idx - e1.idx
+        if diff <= tol and depth >= minHMult * atrVal and qv0 < qv and len > 0 and len <= maxPatBars
+            Pattern p = newPattern(pid, -sg, e1.idx, e2.idx, 1.0 - diff / tol, 3, 15, 150)
+            setSideLine(p, -sg, e1.idx, v.price, 0.0)
+            p.height := (q1 + q2) / 2.0 - qv
+            setStopLvl(p, sg * math.max(q1, q2))
+            addPt(p, v0.idx, v0.price)
+            addPt(p, e1.idx, e1.price)
+            addPt(p, v.idx, v.price)
+            addPt(p, e2.idx, e2.price)
+            res := p
+    res
+
+// Kern Triple Top/Bottom. Punten: e1 – v1 – e2 – v2 – e3 (nieuwste)
+// Regels: max − min van de 3 extremen ≤ tol; beide dalen ≥ tol onder de toppen; hoogte tot neckline ≥ min.
+// hoogte; trend vooraf (punt vóór e1 ligt voorbij de neckline); neckline = horizontaal op het diepste dal.
+coreTriple(array<Pivot> zzArr, int sg, int pid) =>
+    Pattern res = na
+    int n = zzArr.size()
+    if n >= 5 and zzAt(zzArr, 0).dir == sg
+        float tol = atrVal * tolMult
+        Pivot e3 = zzAt(zzArr, 0)
+        Pivot v2 = zzAt(zzArr, 1)
+        Pivot e2 = zzAt(zzArr, 2)
+        Pivot v1 = zzAt(zzArr, 3)
+        Pivot e1 = zzAt(zzArr, 4)
+        float q1 = sg * e1.price
+        float q2 = sg * e2.price
+        float q3 = sg * e3.price
+        float qv1 = sg * v1.price
+        float qv2 = sg * v2.price
+        float qMax = math.max(q1, q2, q3)
+        float qMin = math.min(q1, q2, q3)
+        float rng = qMax - qMin
+        float neckQ = math.min(qv1, qv2)
+        float innerQ = math.max(qv1, qv2)
+        bool prior = n < 6 or sg * zzAt(zzArr, 5).price < neckQ
+        int len = e3.idx - e1.idx
+        if rng <= tol and qMin - innerQ >= tol and qMin - neckQ >= minHMult * atrVal and prior and len > 0 and len <= maxPatBars
+            Pattern p = newPattern(pid, -sg, e1.idx, e3.idx, 1.0 - rng / tol, 5, 20, 200)
+            setSideLine(p, -sg, e1.idx, sg * neckQ, 0.0)
+            p.height := (q1 + q2 + q3) / 3.0 - neckQ
+            setStopLvl(p, sg * qMax)
+            addPt(p, e1.idx, e1.price)
+            addPt(p, v1.idx, v1.price)
+            addPt(p, e2.idx, e2.price)
+            addPt(p, v2.idx, v2.price)
+            addPt(p, e3.idx, e3.price)
+            res := p
+    res
+
+// Kern Head & Shoulders. Punten: ls – v1 – hd – v2 – rs (nieuwste)
+// Regels: hoofd ≥ tol voorbij beide schouders; schouders onderling binnen 2×tol; schouders ≥ tol voorbij
+// de (schuine) neckline door v1–v2; hoofd ≥ min. hoogte voorbij neckline; geen close duidelijk door de
+// neckline tussen v1 en rs; trend vooraf. Stop = rechterschouder; target = neckline ∓ (hoofd − neckline).
+coreHS(array<Pivot> zzArr, int sg, int pid) =>
+    Pattern res = na
+    int n = zzArr.size()
+    if n >= 5 and zzAt(zzArr, 0).dir == sg
+        float tol = atrVal * tolMult
+        Pivot rs = zzAt(zzArr, 0)
+        Pivot v2 = zzAt(zzArr, 1)
+        Pivot hd = zzAt(zzArr, 2)
+        Pivot v1 = zzAt(zzArr, 3)
+        Pivot ls = zzAt(zzArr, 4)
+        if v2.idx > v1.idx and hd.idx > ls.idx and rs.idx > hd.idx
+            float qls = sg * ls.price
+            float qhd = sg * hd.price
+            float qrs = sg * rs.price
+            float qv1 = sg * v1.price
+            float qv2 = sg * v2.price
+            float slQ = (qv2 - qv1) / (v2.idx - v1.idx)
+            float nlLs = qv1 + slQ * (ls.idx - v1.idx)
+            float nlHd = qv1 + slQ * (hd.idx - v1.idx)
+            float nlRs = qv1 + slQ * (rs.idx - v1.idx)
+            float hQ = qhd - nlHd
+            bool prior = n < 6 or sg * zzAt(zzArr, 5).price < qv1
+            int len = rs.idx - ls.idx
+            if qhd > qls + tol and qhd > qrs + tol and math.abs(qls - qrs) <= 2.0 * tol and qls > nlLs + tol and qrs > nlRs + tol and hQ >= minHMult * atrVal and prior and len <= maxPatBars
+                float slR = sg * slQ
+                if isClean(v1.idx, v1.price, slR, v1.idx, rs.idx, -sg, tol)
+                    int t1 = hd.idx - ls.idx
+                    int t2 = rs.idx - hd.idx
+                    float ts = float(math.min(t1, t2)) / math.max(t1, t2)
+                    float ps = 1.0 - math.abs(qls - qrs) / (2.0 * tol)
+                    Pattern p = newPattern(pid, -sg, ls.idx, rs.idx, 0.5 * ps + 0.5 * ts, 5, 15, 150)
+                    setSideLine(p, -sg, ls.idx, lineVal(v1.idx, v1.price, slR, ls.idx), slR)
+                    p.height := hQ
+                    setStopLvl(p, rs.price)
+                    addPt(p, ls.idx, ls.price)
+                    addPt(p, v1.idx, v1.price)
+                    addPt(p, hd.idx, hd.price)
+                    addPt(p, v2.idx, v2.price)
+                    addPt(p, rs.idx, rs.price)
+                    res := p
+    res
+
+// Kern Flag. sg = 1 bull flag, sg = −1 bear flag.
+// Punten: base (start stok) – top (einde stok) – v1 – e2 [– v2]. Met 5 punten worden beide kanaallijnen
+// gefit; met 4 punten (nieuwste = top-kant) loopt de onderlijn parallel door v1.
+// Regels: stok ≥ poleMult × ATR binnen maxPoleBars; vlag ≤ maxFlagBars; kanaal parallel (verschil in
+// verloop ≤ tol) en vlak of tegen de trend in; retracement ≤ maxFlagRetr van de stok; vlagbreedte
+// ≤ 60% van de stok; geen close duidelijk buiten het kanaal. Target = breakout + stoklengte.
+coreFlag(array<Pivot> zzArr, int sg, int pid) =>
+    Pattern res = na
+    int n = zzArr.size()
+    bool caseA = n >= 5 and zzAt(zzArr, 0).dir == -sg
+    bool caseB = n >= 4 and zzAt(zzArr, 0).dir == sg
+    if caseA or caseB
+        float tol = atrVal * tolMult
+        int o = caseA ? 1 : 0
+        Pivot base = zzAt(zzArr, 3 + o)
+        Pivot top  = zzAt(zzArr, 2 + o)
+        Pivot v1   = zzAt(zzArr, 1 + o)
+        Pivot e2   = zzAt(zzArr, o)
+        Pivot nw   = zzAt(zzArr, 0)
+        float qBase = sg * base.price
+        float qTop = sg * top.price
+        float qv1 = sg * v1.price
+        float qe2 = sg * e2.price
+        float pole = qTop - qBase
+        int poleBars = top.idx - base.idx
+        int flagBars = nw.idx - top.idx
+        if pole >= poleMult * atrVal and poleBars > 0 and poleBars <= maxPoleBars and flagBars > 0 and flagBars <= maxFlagBars and e2.idx > top.idx
+            float slU = (qe2 - qTop) / (e2.idx - top.idx)
+            float slL = slU
+            float qv2 = qv1
+            if caseA and nw.idx > v1.idx
+                qv2 := sg * nw.price
+                slL := (qv2 - qv1) / (nw.idx - v1.idx)
+            float dUq = slU * flagBars
+            float dLq = slL * flagBars
+            float qMin = math.min(qv1, qv2)
+            float retr = (qTop - qMin) / pole
+            float wTop = qTop - (qv1 + slL * (top.idx - v1.idx))
+            float wEnd = (qTop + slU * (nw.idx - top.idx)) - (qv1 + slL * (nw.idx - v1.idx))
+            bool parallel = math.abs(dUq - dLq) <= tol
+            bool counter = dUq <= tol and dLq <= tol
+            if parallel and counter and retr <= maxFlagRetr and wTop > 0 and wEnd > 0 and wTop <= 0.6 * pole
+                if isClean(top.idx, top.price, sg * slU, top.idx, nw.idx, sg, tol) and isClean(v1.idx, v1.price, sg * slL, v1.idx, nw.idx, -sg, tol)
+                    float s = 0.5 * (1.0 - math.abs(dUq - dLq) / tol) + 0.5 * clamp01(pole / (2.0 * poleMult * atrVal))
+                    Pattern p = newPattern(pid, sg, base.idx, nw.idx, s, caseA ? 4 : 3, 8, 60)
+                    setSideLine(p, sg, top.idx, top.price, sg * slU)
+                    setSideLine(p, -sg, top.idx, lineVal(v1.idx, v1.price, sg * slL, top.idx), sg * slL)
+                    p.height := pole
+                    setStopLvl(p, sg * qMin)
+                    addPt(p, base.idx, base.price)
+                    addPt(p, top.idx, top.price)
+                    addPt(p, v1.idx, v1.price)
+                    addPt(p, e2.idx, e2.price)
+                    if caseA
+                        addPt(p, nw.idx, nw.price)
+                    res := p
+    res
+
+// Kern Pennant. sg = 1 bullish, sg = −1 bearish. Punten: base – top – v1 – e2 – v2 (nieuwste).
+// Regels: zelfde stok-eisen als de vlag; daarna convergerende lijnen (trendkant dalend, andere kant
+// stijgend in q-ruimte), eindbreedte < 75% van beginbreedte, beginbreedte ≤ 50% van de stok,
+// retracement ≤ maxFlagRetr, geen close duidelijk buiten de lijnen. Verloopt uiterlijk bij de apex.
+corePennant(array<Pivot> zzArr, int sg, int pid) =>
+    Pattern res = na
+    int n = zzArr.size()
+    if n >= 5 and zzAt(zzArr, 0).dir == -sg
+        float tol = atrVal * tolMult
+        Pivot base = zzAt(zzArr, 4)
+        Pivot top  = zzAt(zzArr, 3)
+        Pivot v1   = zzAt(zzArr, 2)
+        Pivot e2   = zzAt(zzArr, 1)
+        Pivot v2   = zzAt(zzArr, 0)
+        float qBase = sg * base.price
+        float qTop = sg * top.price
+        float qv1 = sg * v1.price
+        float qe2 = sg * e2.price
+        float qv2 = sg * v2.price
+        float pole = qTop - qBase
+        int poleBars = top.idx - base.idx
+        int flagBars = v2.idx - top.idx
+        if pole >= poleMult * atrVal and poleBars > 0 and poleBars <= maxPoleBars and flagBars > 0 and flagBars <= maxFlagBars and e2.idx > top.idx and v2.idx > v1.idx
+            float slU = (qe2 - qTop) / (e2.idx - top.idx)
+            float slL = (qv2 - qv1) / (v2.idx - v1.idx)
+            float qMin = math.min(qv1, qv2)
+            float retr = (qTop - qMin) / pole
+            float wTop = qTop - (qv1 + slL * (top.idx - v1.idx))
+            float wEnd = (qTop + slU * (v2.idx - top.idx)) - qv2
+            if slU < 0 and slL > 0 and wTop > 0 and wEnd > 0 and wEnd < wTop * 0.75 and wTop <= 0.5 * pole and retr <= maxFlagRetr
+                if isClean(top.idx, top.price, sg * slU, top.idx, v2.idx, sg, tol) and isClean(v1.idx, v1.price, sg * slL, v1.idx, v2.idx, -sg, tol)
+                    float s = 0.5 * clamp01(1.0 - wEnd / wTop) + 0.5 * clamp01(pole / (2.0 * poleMult * atrVal))
+                    Pattern p = newPattern(pid, sg, base.idx, v2.idx, s, 4, 8, 60)
+                    setSideLine(p, sg, top.idx, top.price, sg * slU)
+                    setSideLine(p, -sg, top.idx, lineVal(v1.idx, v1.price, sg * slL, top.idx), sg * slL)
+                    p.height := pole
+                    setStopLvl(p, sg * qMin)
+                    float apexOff = wTop / (slL - slU)
+                    if apexOff < 5000
+                        p.expireIdx := math.min(p.expireIdx, top.idx + math.round(apexOff))
+                    addPt(p, base.idx, base.price)
+                    addPt(p, top.idx, top.price)
+                    addPt(p, v1.idx, v1.price)
+                    addPt(p, e2.idx, e2.price)
+                    addPt(p, v2.idx, v2.price)
+                    res := p
+    res
+
+// Kern Cup & Handle. sg = 1 cup (bullish), sg = −1 inverse cup (bearish).
+// Punten: r1 (linkerrand) … bodem … r2 (rechterrand) – hd (handle, nieuwste).
+// Regels: randen binnen 2×tol; geen tussenliggende top ≥ tol boven de rand; breedte ≥ cupMinBars;
+// diepte ≥ min. hoogte; bodem in het middelste 60% van de cup; rondheid: ≥ 25% van de closes in de
+// onderste helft (een V-vorm haalt dat niet); handle-retracement ≤ handleRetr van de diepte en
+// handle ≤ halve cupbreedte. Breakoutlijn = horizontaal op de rechterrand; stop = handle-extreem.
+coreCup(array<Pivot> zzArr, int sg, int pid) =>
+    Pattern res = na
+    int n = zzArr.size()
+    if n >= 5 and zzAt(zzArr, 0).dir == -sg
+        float tol = atrVal * tolMult
+        Pivot hd = zzAt(zzArr, 0)
+        Pivot r2 = zzAt(zzArr, 1)
+        float qR2 = sg * r2.price
+        Pivot r1 = na
+        Pivot bot = na
+        float qBot = na
+        for k = 2 to n - 1
+            Pivot pv = zzAt(zzArr, k)
+            if r2.idx - pv.idx > maxPatBars
+                break
+            float q = sg * pv.price
+            if pv.dir == -sg
+                if na(qBot) or q < qBot
+                    qBot := q
+                    bot := pv
+            else
+                if math.abs(q - qR2) <= 2.0 * tol and r2.idx - pv.idx >= cupMinBars
+                    r1 := pv
+                    break
+                if q > qR2 + tol
+                    break
+        if not na(r1) and not na(bot)
+            float qR1 = sg * r1.price
+            float depth = math.min(qR1, qR2) - qBot
+            int width = r2.idx - r1.idx
+            int handleBars = hd.idx - r2.idx
+            if depth >= minHMult * atrVal and width > 0 and handleBars > 0 and handleBars * 2 <= width
+                float botPos = float(bot.idx - r1.idx) / width
+                float retr = (qR2 - sg * hd.price) / depth
+                if botPos >= 0.2 and botPos <= 0.8 and retr > 0 and retr <= handleRetr
+                    int inLow = 0
+                    int cnt = 0
+                    float half = qBot + depth * 0.5
+                    for b = r1.idx to r2.idx
+                        float c = closeAt(b)
+                        if not na(c)
+                            cnt += 1
+                            if sg * c < half
+                                inLow += 1
+                    float frac = cnt > 0 ? float(inLow) / cnt : 0.0
+                    if frac >= 0.25
+                        float s = 0.5 * clamp01(1.0 - math.abs(qR1 - qR2) / (2.0 * tol)) + 0.5 * clamp01(frac / 0.5)
+                        Pattern p = newPattern(pid, sg, r1.idx, hd.idx, s, 4, 30, 250)
+                        setSideLine(p, sg, r1.idx, r2.price, 0.0)
+                        p.height := depth
+                        setStopLvl(p, hd.price)
+                        addPt(p, r1.idx, r1.price)
+                        addPt(p, bot.idx, bot.price)
+                        addPt(p, r2.idx, r2.price)
+                        addPt(p, hd.idx, hd.price)
+                        res := p
+    res
+
+// ── 1. Double Top (bearish): twee gelijke toppen, breakout onder het dal ertussen
+detDoubleTop(array<Pivot> zzArr) =>
+    coreDouble(zzArr, 1, ID_DT)
+
+// ── 2. Double Bottom (bullish): twee gelijke bodems, breakout boven de top ertussen
+detDoubleBottom(array<Pivot> zzArr) =>
+    coreDouble(zzArr, -1, ID_DB)
+
+// ── 3. Triple Top (bearish): drie gelijke toppen, breakout onder het laagste dal
+detTripleTop(array<Pivot> zzArr) =>
+    coreTriple(zzArr, 1, ID_TT)
+
+// ── 4. Triple Bottom (bullish): drie gelijke bodems, breakout boven de hoogste tussentop
+detTripleBottom(array<Pivot> zzArr) =>
+    coreTriple(zzArr, -1, ID_TB)
+
+// ── 5. Head & Shoulders (bearish): hoofd boven twee gelijke schouders, schuine neckline
+detHeadShoulders(array<Pivot> zzArr) =>
+    coreHS(zzArr, 1, ID_HS)
+
+// ── 6. Inverse Head & Shoulders (bullish): gespiegelde versie
+detInvHeadShoulders(array<Pivot> zzArr) =>
+    coreHS(zzArr, -1, ID_IHS)
+
+// ── 7. Rising Wedge (bearish): beide lijnen stijgen (> tol), onderlijn steiler → convergerend
+detRisingWedge(TLGeo g, array<Pivot> zzArr) =>
+    Pattern res = na
+    float tol = atrVal * tolMult
+    if g.ok and g.touches >= minTouches and g.wStart >= minHMult * atrVal
+        if g.dU > tol and g.dL > tol and g.lo.slope > g.up.slope and g.wEnd < g.wStart * 0.85
+            res := makeTL(g, zzArr, ID_RW, -1, true)
+    res
+
+// ── 8. Falling Wedge (bullish): beide lijnen dalen (< −tol), bovenlijn steiler → convergerend
+detFallingWedge(TLGeo g, array<Pivot> zzArr) =>
+    Pattern res = na
+    float tol = atrVal * tolMult
+    if g.ok and g.touches >= minTouches and g.wStart >= minHMult * atrVal
+        if g.dU < -tol and g.dL < -tol and g.up.slope < g.lo.slope and g.wEnd < g.wStart * 0.85
+            res := makeTL(g, zzArr, ID_FW, 1, true)
+    res
+
+// ── 9. Ascending Triangle (bullish): vlakke bovenlijn (|verloop| ≤ tol), stijgende onderlijn
+detAscTriangle(TLGeo g, array<Pivot> zzArr) =>
+    Pattern res = na
+    float tol = atrVal * tolMult
+    if g.ok and g.touches >= minTouches and g.wStart >= minHMult * atrVal
+        if math.abs(g.dU) <= tol and g.dL > tol and g.wEnd < g.wStart * 0.85
+            res := makeTL(g, zzArr, ID_AT, 1, true)
+    res
+
+// ── 10. Descending Triangle (bearish): vlakke onderlijn, dalende bovenlijn
+detDescTriangle(TLGeo g, array<Pivot> zzArr) =>
+    Pattern res = na
+    float tol = atrVal * tolMult
+    if g.ok and g.touches >= minTouches and g.wStart >= minHMult * atrVal
+        if math.abs(g.dL) <= tol and g.dU < -tol and g.wEnd < g.wStart * 0.85
+            res := makeTL(g, zzArr, ID_DTR, -1, true)
+    res
+
+// ── 11. Symmetrical Triangle (neutraal → richting bij breakout): dalende bovenlijn, stijgende onderlijn
+detSymTriangle(TLGeo g, array<Pivot> zzArr) =>
+    Pattern res = na
+    float tol = atrVal * tolMult
+    if g.ok and g.touches >= minTouches and g.wStart >= minHMult * atrVal
+        if g.dU < -tol and g.dL > tol and g.wEnd < g.wStart * 0.85
+            res := makeTL(g, zzArr, ID_ST, 0, true)
+    res
+
+// ── 12. Bull Flag: stok omhoog + parallel kanaal vlak/dalend
+detBullFlag(array<Pivot> zzArr) =>
+    coreFlag(zzArr, 1, ID_BUF)
+
+// ── 13. Bear Flag: stok omlaag + parallel kanaal vlak/stijgend
+detBearFlag(array<Pivot> zzArr) =>
+    coreFlag(zzArr, -1, ID_BEF)
+
+// ── 14. Bullish Pennant: stok omhoog + kleine convergerende driehoek
+detBullPennant(array<Pivot> zzArr) =>
+    corePennant(zzArr, 1, ID_BUP)
+
+// ── 15. Bearish Pennant: stok omlaag + kleine convergerende driehoek
+detBearPennant(array<Pivot> zzArr) =>
+    corePennant(zzArr, -1, ID_BEP)
+
+// ── 16. Rectangle (neutraal → bullish of bearish breakout): beide lijnen vlak, breedte constant (± tol)
+detRectangle(TLGeo g, array<Pivot> zzArr) =>
+    Pattern res = na
+    float tol = atrVal * tolMult
+    if g.ok and g.touches >= minTouches and g.wStart >= minHMult * atrVal
+        if math.abs(g.dU) <= tol and math.abs(g.dL) <= tol and math.abs(g.wStart - g.wEnd) <= tol
+            res := makeTL(g, zzArr, ID_RECT, 0, false)
+    res
+
+// ── 17. Cup & Handle (bullish)
+detCupHandle(array<Pivot> zzArr) =>
+    coreCup(zzArr, 1, ID_CUP)
+
+// ── 18. Inverse Cup & Handle (bearish)
+detInvCupHandle(array<Pivot> zzArr) =>
+    coreCup(zzArr, -1, ID_ICUP)
+
+// Registratie van een gedetecteerd patroon (scorefilter, één-per-type-regel, telling)
+registerPattern(Pattern p) =>
+    bool added = false
+    if not na(p)
+        if p.baseScore + 20.0 >= minScore
+            bool evolve = false
+            if pats.size() > 0
+                for i = 0 to pats.size() - 1
+                    Pattern o = pats.get(i)
+                    if o.pid == p.pid and o.status == 0 and not o.gone
+                        if p.startIdx <= o.lastIdx
+                            evolve := true
+                            o.gone := true
+                        else
+                            o.status := 4
+                            o.reason := "vervangen"
+            if not evolve
+                stDet.set(p.pid, stDet.get(p.pid) + 1)
+            pats.push(p)
+            added := true
+    added
+
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+// 5. BEVESTIGING (state machine per patroon, alleen op bevestigde bars)
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+failPattern(Pattern p, string why) =>
+    p.status := 4
+    p.reason := why
+    p
+
+breakoutPattern(Pattern p, int bdir, float lvl, array<bool> fBull, array<bool> fBear, array<string> msgs) =>
+    if p.dir == 0
+        p.dir := bdir
+    bool volOk = not useVolF or na(volume) or na(volSma) or volume > volSma * volMult
+    bool trendOk = not useTrendF or na(emaVal) or (bdir == 1 ? close > emaVal : close < emaVal)
+    float vPts = na(volume) or na(volSma) or volSma <= 0 ? 10.0 : 20.0 * clamp01((volume / volSma - 0.8) / 1.2)
+    p.score := math.min(100.0, p.baseScore + vPts)
+    float stp = bdir == 1 ? p.stopBull : p.stopBear
+    float tgt = lvl + bdir * p.height
+    float risk = bdir * (close - stp)
+    float reward = bdir * (tgt - close)
+    if not volOk or not trendOk
+        failPattern(p, "filter")
+    else if p.score < minScore
+        failPattern(p, "score")
+    else if na(stp) or na(risk) or risk <= 0 or reward <= 0
+        failPattern(p, "R:R ongeldig")
+    else
+        p.status := 1
+        p.brkIdx := bar_index
+        p.entry := close
+        p.tgt := tgt
+        p.stp := stp
+        p.rr := reward / risk
+        stBrk.set(p.pid, stBrk.get(p.pid) + 1)
+        stSumRR.set(p.pid, stSumRR.get(p.pid) + p.rr)
+        if bdir == 1
+            fBull.set(p.pid, true)
+        else
+            fBear.set(p.pid, true)
+        string m = syminfo.ticker + " (" + timeframe.period + "): " + PAT_NAMES.get(p.pid) + " " + (bdir == 1 ? "BULLISH ▲" : "BEARISH ▼") + " breakout @ " + str.tostring(close, format.mintick) + " | Target: " + str.tostring(tgt, format.mintick) + " | Stop: " + str.tostring(stp, format.mintick) + " | R:R " + str.tostring(p.rr, "#.##") + " | Score: " + str.tostring(math.round(p.score))
+        msgs.push(m)
+    p
+
+updateState(Pattern p, array<bool> fBull, array<bool> fBear, array<string> msgs) =>
+    if not p.gone
+        float buf = atrVal * brkBufMult
+        if p.status == 0
+            float uv = p.hasU ? lineVal(p.ux1, p.uy1, p.uSlope, bar_index) : na
+            float lv = p.hasL ? lineVal(p.lx1, p.ly1, p.lSlope, bar_index) : na
+            bool inval = false
+            if p.dir == 1 and not na(p.stopBull) and low < p.stopBull
+                inval := true
+            if p.dir == -1 and not na(p.stopBear) and high > p.stopBear
+                inval := true
+            if p.failOpp and p.dir == 1 and p.hasL and close < lv - buf
+                inval := true
+            if p.failOpp and p.dir == -1 and p.hasU and close > uv + buf
+                inval := true
+            if inval
+                failPattern(p, "ongeldig")
+            else if bar_index > p.expireIdx
+                failPattern(p, "verlopen")
+            else
+                int bdir = 0
+                if p.dir >= 0 and p.hasU and close > uv + buf
+                    bdir := 1
+                else if p.dir <= 0 and p.hasL and close < lv - buf
+                    bdir := -1
+                if bdir != 0
+                    breakoutPattern(p, bdir, bdir == 1 ? uv : lv, fBull, fBear, msgs)
+        else if p.status == 1
+            bool hitS = p.dir == 1 ? low <= p.stp : high >= p.stp
+            bool hitT = p.dir == 1 ? high >= p.tgt : low <= p.tgt
+            if hitS
+                p.status := 3
+                stLoss.set(p.pid, stLoss.get(p.pid) + 1)
+                stSumR.set(p.pid, stSumR.get(p.pid) - 1.0)
+            else if hitT
+                p.status := 2
+                stWin.set(p.pid, stWin.get(p.pid) + 1)
+                stSumR.set(p.pid, stSumR.get(p.pid) + p.rr)
+            else if bar_index - p.brkIdx >= maxTradeBars
+                p.status := 5
+    p
+
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+// 6. TEKENEN
+//    stippellijn = in vorming | doorgetrokken = bevestigd | grijs = gefaald
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+patColor(Pattern p) =>
+    color c = p.dir == 1 ? colBull : p.dir == -1 ? colBear : colNeu
+    if p.status == 3 or p.status == 4
+        c := colFail
+    c
+
+statusText(Pattern p) =>
+    string s = switch p.status
+        0 => "in vorming"
+        1 => "breakout bevestigd"
+        2 => "target geraakt ✓"
+        3 => "gefaald (stop geraakt) ✗"
+        5 => "verlopen na breakout"
+        => "gefaald: " + p.reason
+    s
+
+labelText(Pattern p) =>
+    string arrow = p.dir == 1 ? "▲" : p.dir == -1 ? "▼" : "▲▼"
+    PAT_NAMES.get(p.pid) + " " + arrow + " " + str.tostring(math.round(p.score)) + "\n" + statusText(p)
+
+tipText(Pattern p) =>
+    string t = PAT_NAMES.get(p.pid) + "\nStatus: " + statusText(p) + "\nScore: " + str.tostring(p.score, "#.0") + (p.status == 0 ? " (voorlopig, zonder volume)" : "")
+    if not na(p.entry)
+        t += "\nBreakout: " + str.tostring(p.entry, format.mintick) + "\nTarget: " + str.tostring(p.tgt, format.mintick) + "\nStop: " + str.tostring(p.stp, format.mintick) + "\nR:R: " + str.tostring(p.rr, "#.##")
+    else
+        t += "\nMeasured move: " + str.tostring(p.height, format.mintick)
+    t
+
+deleteDrawings(Pattern p) =>
+    if p.outline.size() > 0
+        for ln in p.outline
+            line.delete(ln)
+        p.outline.clear()
+    if not na(p.uLn)
+        line.delete(p.uLn)
+        p.uLn := na
+    if not na(p.lLn)
+        line.delete(p.lLn)
+        p.lLn := na
+    if not na(p.tLn)
+        line.delete(p.tLn)
+        p.tLn := na
+    if not na(p.sLn)
+        line.delete(p.sLn)
+        p.sLn := na
+    if not na(p.lbl)
+        label.delete(p.lbl)
+        p.lbl := na
+    p
+
+drawNew(Pattern p) =>
+    color c = patColor(p)
+    if showOutline and p.px.size() >= 2
+        for i = 0 to p.px.size() - 2
+            p.outline.push(line.new(p.px.get(i), p.py.get(i), p.px.get(i + 1), p.py.get(i + 1), color = color.new(c, 50), width = 1))
+    int xEnd = p.status == 0 ? bar_index : nz(p.brkIdx, bar_index)
+    if p.hasU
+        p.uLn := line.new(p.ux1, p.uy1, xEnd, lineVal(p.ux1, p.uy1, p.uSlope, xEnd), color = c, style = line.style_dotted, width = 2)
+    if p.hasL
+        p.lLn := line.new(p.lx1, p.ly1, xEnd, lineVal(p.lx1, p.ly1, p.lSlope, xEnd), color = c, style = line.style_dotted, width = 2)
+    bool above = p.dir != 1
+    float ly = p.py.size() > 0 ? (above ? p.py.max() : p.py.min()) : close
+    p.lbl := label.new(p.lastIdx, ly, labelText(p), color = c, textcolor = color.white, style = above ? label.style_label_down : label.style_label_up, size = lblSz, tooltip = tipText(p))
+    p
+
+syncDrawing(Pattern p) =>
+    if na(p.lbl)
+        drawNew(p)
+    if p.status == 0
+        if not na(p.uLn)
+            line.set_xy2(p.uLn, bar_index, lineVal(p.ux1, p.uy1, p.uSlope, bar_index))
+        if not na(p.lLn)
+            line.set_xy2(p.lLn, bar_index, lineVal(p.lx1, p.ly1, p.lSlope, bar_index))
+    if p.status != p.drawnStatus
+        color c = patColor(p)
+        string sty = p.status == 0 ? line.style_dotted : line.style_solid
+        if not na(p.uLn)
+            line.set_color(p.uLn, c)
+            line.set_style(p.uLn, sty)
+        if not na(p.lLn)
+            line.set_color(p.lLn, c)
+            line.set_style(p.lLn, sty)
+        if p.outline.size() > 0
+            for ln in p.outline
+                line.set_color(ln, color.new(c, 50))
+        label.set_color(p.lbl, c)
+        label.set_text(p.lbl, labelText(p))
+        label.set_tooltip(p.lbl, tipText(p))
+        if not na(p.brkIdx) and not na(p.tgt) and na(p.tLn)
+            color dc = p.dir == 1 ? colBull : colBear
+            p.tLn := line.new(p.brkIdx, p.tgt, bar_index, p.tgt, color = dc, style = line.style_dashed, width = 1)
+            p.sLn := line.new(p.brkIdx, p.stp, bar_index, p.stp, color = colStop, style = line.style_dashed, width = 1)
+        p.drawnStatus := p.status
+    if p.status == 1 and not na(p.tLn)
+        line.set_x2(p.tLn, bar_index)
+        line.set_x2(p.sLn, bar_index)
+    p
+
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+// 7. HOOFDLOOP: pivots → detectie → bevestiging → tekenen
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+array<bool>   brkBull = array.new<bool>(N_PAT, false)    // bullish breakout deze bar, per patroon
+array<bool>   brkBear = array.new<bool>(N_PAT, false)    // bearish breakout deze bar, per patroon
+array<string> alertMsgs = array.new<string>()
+
+if barstate.isconfirmed
+    // eigen close-buffer bijwerken
+    cBuf.push(close)
+    cLast := bar_index
+    if cBuf.size() > BUF_MAX
+        cBuf.shift()
+
+    // bevestigde pivots toevoegen aan de zigzag
+    bool changed = false
+    if not na(ph)
+        changed := addPivot(zz, ph, bar_index - rightBars, 1)
+    if not na(pl)
+        bool c2 = addPivot(zz, pl, bar_index - rightBars, -1)
+        changed := changed or c2
+
+    // detectie (alleen als de zigzag veranderde)
+    if changed and zz.size() >= 4 and not na(atrVal) and atrVal > 0
+        // Reversal: Triple heeft voorrang op Double
+        Pattern pTT = na
+        if enTT
+            pTT := detTripleTop(zz)
+        if not na(pTT)
+            registerPattern(pTT)
+        else if enDT
+            registerPattern(detDoubleTop(zz))
+        Pattern pTB = na
+        if enTB
+            pTB := detTripleBottom(zz)
+        if not na(pTB)
+            registerPattern(pTB)
+        else if enDB
+            registerPattern(detDoubleBottom(zz))
+        if enHS
+            registerPattern(detHeadShoulders(zz))
+        if enIHS
+            registerPattern(detInvHeadShoulders(zz))
+
+        // Vlaggen & pennants (pennant gaat voor flag)
+        bool gotFlag = false
+        Pattern pBu = na
+        if enBuP
+            pBu := detBullPennant(zz)
+        if na(pBu) and enBuF
+            pBu := detBullFlag(zz)
+        if not na(pBu)
+            gotFlag := true
+            registerPattern(pBu)
+        Pattern pBe = na
+        if enBeP
+            pBe := detBearPennant(zz)
+        if na(pBe) and enBeF
+            pBe := detBearFlag(zz)
+        if not na(pBe)
+            gotFlag := true
+            registerPattern(pBe)
+
+        // Trendlijnpatronen (alleen als er geen vlag/pennant op deze pivot zit)
+        if not gotFlag
+            TLGeo g = analyzeTL(zz)
+            if g.ok
+                if enRW
+                    registerPattern(detRisingWedge(g, zz))
+                if enFW
+                    registerPattern(detFallingWedge(g, zz))
+                if enAT
+                    registerPattern(detAscTriangle(g, zz))
+                if enDTr
+                    registerPattern(detDescTriangle(g, zz))
+                if enST
+                    registerPattern(detSymTriangle(g, zz))
+                if enRect
+                    registerPattern(detRectangle(g, zz))
+
+        // Cup & Handle
+        if enCup
+            registerPattern(detCupHandle(zz))
+        if enICup
+            registerPattern(detInvCupHandle(zz))
+
+    // bevestiging: state machine voor alle patronen
+    if pats.size() > 0
+        for i = 0 to pats.size() - 1
+            updateState(pats.get(i), brkBull, brkBear, alertMsgs)
+
+    // opruimen: vervangen patronen en (optioneel) gefaalde patronen
+    if pats.size() > 0
+        for i = pats.size() - 1 to 0
+            Pattern p = pats.get(i)
+            if p.gone or (not showFailed and (p.status == 3 or p.status == 4))
+                deleteDrawings(p)
+                pats.remove(i)
+
+    // tekenlimiet: oudste afgehandelde patroon eerst weg, anders het oudste
+    while pats.size() > maxDrawn
+        int rm = 0
+        for i = 0 to pats.size() - 1
+            if pats.get(i).status >= 2
+                rm := i
+                break
+        deleteDrawings(pats.get(rm))
+        pats.remove(rm)
+
+    // tekenen
+    if pats.size() > 0
+        for i = 0 to pats.size() - 1
+            syncDrawing(pats.get(i))
+
+plot(showEma ? emaVal : na, "EMA (trendfilter)", color = color.new(color.orange, 0), linewidth = 1)
+
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+// 8. ALERTS
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+bool aDT    = brkBear.get(ID_DT)
+bool aDB    = brkBull.get(ID_DB)
+bool aTT    = brkBear.get(ID_TT)
+bool aTB    = brkBull.get(ID_TB)
+bool aHS    = brkBear.get(ID_HS)
+bool aIHS   = brkBull.get(ID_IHS)
+bool aRW    = brkBear.get(ID_RW)
+bool aFW    = brkBull.get(ID_FW)
+bool aAT    = brkBull.get(ID_AT)
+bool aDTr   = brkBear.get(ID_DTR)
+bool aST    = brkBull.get(ID_ST) or brkBear.get(ID_ST)
+bool aBuF   = brkBull.get(ID_BUF)
+bool aBeF   = brkBear.get(ID_BEF)
+bool aBuP   = brkBull.get(ID_BUP)
+bool aBeP   = brkBear.get(ID_BEP)
+bool aRectU = brkBull.get(ID_RECT)
+bool aRectD = brkBear.get(ID_RECT)
+bool aCup   = brkBull.get(ID_CUP)
+bool aICup  = brkBear.get(ID_ICUP)
+bool aAnyBull = brkBull.includes(true)
+bool aAnyBear = brkBear.includes(true)
+
+alertcondition(aDT,    "Double Top",                   "{{ticker}} ({{interval}}): Double Top – bearish breakout @ {{close}}")
+alertcondition(aDB,    "Double Bottom",                "{{ticker}} ({{interval}}): Double Bottom – bullish breakout @ {{close}}")
+alertcondition(aTT,    "Triple Top",                   "{{ticker}} ({{interval}}): Triple Top – bearish breakout @ {{close}}")
+alertcondition(aTB,    "Triple Bottom",                "{{ticker}} ({{interval}}): Triple Bottom – bullish breakout @ {{close}}")
+alertcondition(aHS,    "Head & Shoulders",             "{{ticker}} ({{interval}}): Head & Shoulders – bearish breakout @ {{close}}")
+alertcondition(aIHS,   "Inverse Head & Shoulders",     "{{ticker}} ({{interval}}): Inverse H&S – bullish breakout @ {{close}}")
+alertcondition(aRW,    "Rising Wedge",                 "{{ticker}} ({{interval}}): Rising Wedge – bearish breakout @ {{close}}")
+alertcondition(aFW,    "Falling Wedge",                "{{ticker}} ({{interval}}): Falling Wedge – bullish breakout @ {{close}}")
+alertcondition(aAT,    "Ascending Triangle",           "{{ticker}} ({{interval}}): Ascending Triangle – bullish breakout @ {{close}}")
+alertcondition(aDTr,   "Descending Triangle",          "{{ticker}} ({{interval}}): Descending Triangle – bearish breakout @ {{close}}")
+alertcondition(aST,    "Symmetrical Triangle",         "{{ticker}} ({{interval}}): Symmetrical Triangle – breakout @ {{close}}")
+alertcondition(aBuF,   "Bull Flag",                    "{{ticker}} ({{interval}}): Bull Flag – bullish breakout @ {{close}}")
+alertcondition(aBeF,   "Bear Flag",                    "{{ticker}} ({{interval}}): Bear Flag – bearish breakout @ {{close}}")
+alertcondition(aBuP,   "Bullish Pennant",              "{{ticker}} ({{interval}}): Bullish Pennant – bullish breakout @ {{close}}")
+alertcondition(aBeP,   "Bearish Pennant",              "{{ticker}} ({{interval}}): Bearish Pennant – bearish breakout @ {{close}}")
+alertcondition(aRectU, "Rectangle bullish breakout",   "{{ticker}} ({{interval}}): Rectangle – bullish breakout @ {{close}}")
+alertcondition(aRectD, "Rectangle bearish breakout",   "{{ticker}} ({{interval}}): Rectangle – bearish breakout @ {{close}}")
+alertcondition(aCup,   "Cup & Handle",                 "{{ticker}} ({{interval}}): Cup & Handle – bullish breakout @ {{close}}")
+alertcondition(aICup,  "Inverse Cup & Handle",         "{{ticker}} ({{interval}}): Inverse Cup & Handle – bearish breakout @ {{close}}")
+alertcondition(aAnyBull, "Any bullish pattern",        "{{ticker}} ({{interval}}): bullish patroon-breakout @ {{close}}")
+alertcondition(aAnyBear, "Any bearish pattern",        "{{ticker}} ({{interval}}): bearish patroon-breakout @ {{close}}")
+
+// Dynamische alert met ticker, timeframe, patroon, richting, breakoutprijs, target en stop
+if useDynAlert and alertMsgs.size() > 0
+    for m in alertMsgs
+        alert(m, alert.freq_once_per_bar_close)
+
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+// 9. STATISTIEKENTABEL (alleen echt berekende waarden)
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+var table statTbl = showTable ? table.new(tblPos, 7, N_PAT + 2, bgcolor = color.new(color.black, 15), frame_color = color.gray, frame_width = 1, border_color = color.new(color.gray, 60), border_width = 1) : na
+
+fmtPct(int w, int l) =>
+    w + l > 0 ? str.tostring(100.0 * w / (w + l), "#.0") + "%" : "–"
+
+fmtAvg(float s, int n) =>
+    n > 0 ? str.tostring(s / n, "#.##") : "–"
+
+if showTable and barstate.islast and not na(statTbl)
+    color hc = color.new(color.gray, 30)
+    table.cell(statTbl, 0, 0, "Patroon", text_color = color.white, bgcolor = hc, text_size = size.tiny)
+    table.cell(statTbl, 1, 0, "Detecties", text_color = color.white, bgcolor = hc, text_size = size.tiny)
+    table.cell(statTbl, 2, 0, "Breakouts", text_color = color.white, bgcolor = hc, text_size = size.tiny)
+    table.cell(statTbl, 3, 0, "Target / Stop", text_color = color.white, bgcolor = hc, text_size = size.tiny)
+    table.cell(statTbl, 4, 0, "% target vóór stop", text_color = color.white, bgcolor = hc, text_size = size.tiny)
+    table.cell(statTbl, 5, 0, "Gem. R:R (gepland)", text_color = color.white, bgcolor = hc, text_size = size.tiny)
+    table.cell(statTbl, 6, 0, "Gem. resultaat (R)", text_color = color.white, bgcolor = hc, text_size = size.tiny)
+    int tDet = 0
+    int tBrk = 0
+    int tWin = 0
+    int tLoss = 0
+    float tRR = 0.0
+    float tR = 0.0
+    for i = 0 to N_PAT - 1
+        int d = stDet.get(i)
+        int b = stBrk.get(i)
+        int w = stWin.get(i)
+        int l = stLoss.get(i)
+        tDet += d
+        tBrk += b
+        tWin += w
+        tLoss += l
+        tRR += stSumRR.get(i)
+        tR += stSumR.get(i)
+        table.cell(statTbl, 0, i + 1, PAT_NAMES.get(i), text_color = color.white, text_size = size.tiny, text_halign = text.align_left)
+        table.cell(statTbl, 1, i + 1, str.tostring(d), text_color = color.white, text_size = size.tiny)
+        table.cell(statTbl, 2, i + 1, str.tostring(b), text_color = color.white, text_size = size.tiny)
+        table.cell(statTbl, 3, i + 1, str.tostring(w) + " / " + str.tostring(l), text_color = color.white, text_size = size.tiny)
+        table.cell(statTbl, 4, i + 1, fmtPct(w, l), text_color = color.white, text_size = size.tiny)
+        table.cell(statTbl, 5, i + 1, fmtAvg(stSumRR.get(i), b), text_color = color.white, text_size = size.tiny)
+        table.cell(statTbl, 6, i + 1, fmtAvg(stSumR.get(i), w + l), text_color = color.white, text_size = size.tiny)
+    table.cell(statTbl, 0, N_PAT + 1, "Totaal", text_color = color.white, bgcolor = hc, text_size = size.tiny, text_halign = text.align_left)
+    table.cell(statTbl, 1, N_PAT + 1, str.tostring(tDet), text_color = color.white, bgcolor = hc, text_size = size.tiny)
+    table.cell(statTbl, 2, N_PAT + 1, str.tostring(tBrk), text_color = color.white, bgcolor = hc, text_size = size.tiny)
+    table.cell(statTbl, 3, N_PAT + 1, str.tostring(tWin) + " / " + str.tostring(tLoss), text_color = color.white, bgcolor = hc, text_size = size.tiny)
+    table.cell(statTbl, 4, N_PAT + 1, fmtPct(tWin, tLoss), text_color = color.white, bgcolor = hc, text_size = size.tiny)
+    table.cell(statTbl, 5, N_PAT + 1, fmtAvg(tRR, tBrk), text_color = color.white, bgcolor = hc, text_size = size.tiny)
+    table.cell(statTbl, 6, N_PAT + 1, fmtAvg(tR, tWin + tLoss), text_color = color.white, bgcolor = hc, text_size = size.tiny)
+
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+//  UITLEG VAN ALLE INPUTS
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+//  1. Pivots & toleranties
+//     • Pivot links / rechts ........ bars links/rechts die lager (top) of hoger (bodem) moeten zijn.
+//                                     Rechts = vertraging: een pivot is pas 'rechts' bars later bekend.
+//     • ATR-lengte .................. periode van de ATR waar alle toleranties aan gekoppeld zijn (14).
+//     • Tolerantie (× ATR) .......... hoeveel toppen/bodems mogen verschillen om "gelijk" te zijn, wanneer
+//                                     een lijn "vlak" is en hoe ver een close door een lijn mag zonder
+//                                     de lijn te breken. Schouders H&S en cup-randen: 2 × tolerantie.
+//     • Min. patroonhoogte (× ATR) .. minimale hoogte (neckline ↔ extreem, of breedte bij de start van
+//                                     triangles/wedges/rectangle/cup-diepte). Filtert ruis.
+//     • Min. raakpunten ............. totaal aantal pivots op boven- + onderlijn (4 = 2+2, 6 = 3+3).
+//     • Max. patroonlengte (bars) ... langere formaties worden genegeerd.
+//  2. Bevestiging & filters
+//     • Breakout-buffer (× ATR) ..... de close moet zóveel voorbij de lijn sluiten (0 = elke close erdoor).
+//     • Max. bars in vorming ........ bars na de laatste pivot waarbinnen de breakout moet komen.
+//     • Max. bars na breakout ....... daarna wordt een open trade "verlopen" (telt niet in target-%).
+//     • Volumefilter ................ breakout-bar moet volume > SMA(volume,20) × factor hebben.
+//     • Trendfilter EMA ............. bullish breakouts alleen boven de EMA, bearish alleen eronder.
+//     • Minimale kwaliteitsscore .... patronen onder deze score worden niet getoond / niet bevestigd.
+//  3. Vlaggen, pennants & cup
+//     • Min. vlaggenstok (× ATR) .... minimale lengte van de impulsbeweging vóór een vlag/pennant.
+//     • Max. bars vlaggenstok ....... de stok moet binnen zoveel bars gevormd zijn (snelle beweging).
+//     • Max. bars vlag / pennant .... maximale duur van de consolidatie.
+//     • Max. retracement vlag ....... hoe diep de vlag mag terugzakken als deel van de stok (0.5 = 50%).
+//     • Min. breedte cup ............ minimaal aantal bars tussen linker- en rechterrand.
+//     • Max. retracement handle ..... maximale diepte van de handle als deel van de cup-diepte.
+//  4/5. Patroon-toggles ............. elk patroon afzonderlijk aan/uit, per categorie gegroepeerd.
+//  6. Weergave ...................... omtrek, gefaalde patronen tonen, max. aantal patronen (tekenlimiet),
+//                                     labelgrootte, kleuren (bullish/bearish/neutraal/gefaald/stop), EMA-plot.
+//  7. Alerts ........................ dynamische alert() aan/uit. Voor de alertcondition-meldingen: maak
+//                                     een alert aan op deze indicator en kies het gewenste patroon.
+//                                     Kies voor beide types bij voorkeur "Once Per Bar Close".
+//  8. Statistieken .................. tabel aan/uit en positie. Kolommen: detecties, breakouts, aantal
+//                                     target/stop geraakt, % target vóór stop, gemiddelde geplande R:R
+//                                     van de breakouts en gemiddeld gerealiseerd resultaat in R
+//                                     (target = +R:R, stop = −1R).
+//
+//  GEVOELIGHEID TUNEN
+//  ──────────────────
+//  • Meer patronen:   Pivot links/rechts lager (3/3), Tolerantie hoger (0.7–1.0), Min. patroonhoogte lager
+//                     (1.0), Min. raakpunten 4, Min. score lager (20–30), Breakout-buffer 0.
+//  • Minder ruis:     Pivot links/rechts hoger (8/8 of 10/10), Tolerantie lager (0.3), Min. patroonhoogte
+//                     hoger (2–3), Min. raakpunten 5–6, Min. score 55–70, volume- en/of trendfilter aan.
+//  • Snellere signalen: Pivot rechts verlagen (bijv. links 5 / rechts 2). Let op: hoe kleiner 'rechts',
+//                     hoe meer kleine swings en dus meer valse patronen.
+//  • Vlaggen: lagere Min. vlaggenstok (2×ATR) vindt meer vlaggen, hogere (4–5×ATR) alleen sterke impulsen.
+//  • Hogere timeframes (dag/week): 5/5 en tolerantie 0.5 werken meestal goed. Intraday (1–15 min):
+//    probeer 8/8, tolerantie 0.4 en een breakout-buffer van 0.2 om ruis te beperken.
+//  • Gebruik de statistiekentabel om instellingen te vergelijken: verander één input tegelijk en kijk naar
+//    "% target vóór stop" en "Gem. resultaat (R)" over voldoende detecties (tientallen, niet een handvol).
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
