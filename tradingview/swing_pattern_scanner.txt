@@ -85,6 +85,7 @@ GRP_CONT = "5. Continuation-patronen"
 GRP_VIS  = "6. Weergave"
 GRP_ALR  = "7. Alerts"
 GRP_TBL  = "8. Statistieken"
+GRP_BT   = "9. Backtest: doel na breakout"
 
 leftBars    = input.int(5, "Pivot links (bars)", minval = 1, maxval = 50, group = GRP_PIV)
 rightBars   = input.int(5, "Pivot rechts (bars)", minval = 1, maxval = 50, group = GRP_PIV)
@@ -154,6 +155,11 @@ useDynAlert = input.bool(true, "Dynamische alert() bij breakout", group = GRP_AL
 showTable   = input.bool(true, "Statistiekentabel tonen", group = GRP_TBL)
 tblPosStr   = input.string("Rechtsonder", "Positie tabel", options = ["Rechtsboven", "Rechtsonder", "Linksboven", "Linksonder"], group = GRP_TBL)
 tblSizeStr  = input.string("tiny", "Tekstgrootte tabel", options = ["tiny", "small"], group = GRP_TBL)
+
+showBT      = input.bool(true, "Backtest-kolommen in de tabel", group = GRP_BT)
+goalPct     = input.float(10.0, "Doel na breakout (%)", minval = 0.5, maxval = 200.0, step = 0.5, tooltip = "Een breakout is 'geslaagd' als de koers vanaf de breakout-close dit percentage haalt (bearish: daalt).", group = GRP_BT)
+rtMargin    = input.float(0.25, "Retest-marge (× ATR)", minval = 0.0, maxval = 5.0, step = 0.05, tooltip = "Retest = de low komt na de breakout tot op deze afstand van de doorbroken lijn (of eronder).", group = GRP_BT)
+goalBars    = input.int(120, "Max. bars om het doel te halen", minval = 5, maxval = 2000, group = GRP_BT)
 
 // ═══════════════════════════════════════════════════════════════════════════════════════════════
 // 2. TYPES, STATE & PIVOTS
@@ -248,6 +254,11 @@ type Pattern
     float        botLvl      = na
     bool         sigPlaced   = false
     int          regId       = 0
+    float        rtLvl       = na
+    bool         retested    = false
+    int          goalRes     = 0
+    int          goalBarsTo  = na
+    int          drawnGoal   = -1
     int          drawnStatus = -1
     array<int>   px
     array<float> py
@@ -272,6 +283,12 @@ var array<int>   stWin   = array.new<int>(N_PAT, 0)
 var array<int>   stLoss  = array.new<int>(N_PAT, 0)
 var array<float> stSumRR = array.new<float>(N_PAT, 0.0)
 var array<float> stSumR  = array.new<float>(N_PAT, 0.0)
+// Backtest doel na breakout: 1 = doel zonder retest, 2 = doel na retest, 3 = doel niet gehaald
+var array<int>   stGDir  = array.new<int>(N_PAT, 0)
+var array<int>   stGAft  = array.new<int>(N_PAT, 0)
+var array<int>   stGNo   = array.new<int>(N_PAT, 0)
+var array<int>   stGRt   = array.new<int>(N_PAT, 0)       // aantal signalen met een retest (ongeacht doel)
+var array<float> stGDays = array.new<float>(N_PAT, 0.0)   // som van bars tot het doel (direct)
 var array<int>    regCounter = array.from(0)        // volgnummer van het nieuwste gevonden patroon
 var array<string> lastSig = array.from("", "", "")   // [patroon, datum, prijs] van het laatste signaal
 var array<int>   sigStack = array.from(-1, 0, 0)       // [bar, aantal bull-labels, aantal bear-labels] om labels te stapelen
@@ -958,6 +975,7 @@ breakoutPattern(Pattern p, int bdir, float lvl, float trig, array<bool> fBull, a
         p.tgt := tgt
         p.stp := stp
         p.rr := reward / risk
+        p.rtLvl := trig != lvl ? trig : na
         stBrk.set(p.pid, stBrk.get(p.pid) + 1)
         stSumRR.set(p.pid, stSumRR.get(p.pid) + p.rr)
         if bdir == 1
@@ -969,6 +987,33 @@ breakoutPattern(Pattern p, int bdir, float lvl, float trig, array<bool> fBull, a
         lastSig.set(0, PAT_NAMES.get(p.pid) + (bdir == 1 ? " ▲" : " ▼"))
         lastSig.set(1, str.format_time(time, "dd-MM-yyyy", syminfo.timezone))
         lastSig.set(2, str.tostring(close, format.mintick))
+    p
+
+// Backtest: haalt de koers na de breakout +doel% ZONDER eerst de doorbroken lijn te retesten?
+// Gemeten vanaf de bar NA de breakout, onafhankelijk van target/stop. Raakt één bar zowel de lijn als
+// het doel, dan telt dat (conservatief) als "na retest".
+trackGoal(Pattern p) =>
+    if not na(p.brkIdx) and p.goalRes == 0 and bar_index > p.brkIdx
+        float m = atrVal * rtMargin
+        float ref = not na(p.rtLvl) ? p.rtLvl : p.dir == 1 ? lineVal(p.ux1, p.uy1, p.uSlope, bar_index) : lineVal(p.lx1, p.ly1, p.lSlope, bar_index)
+        bool touch = p.dir == 1 ? low <= ref + m : high >= ref - m
+        float goal = p.dir == 1 ? p.entry * (1.0 + goalPct / 100.0) : p.entry * (1.0 - goalPct / 100.0)
+        bool hit = p.dir == 1 ? high >= goal : low <= goal
+        if touch and not p.retested
+            p.retested := true
+            stGRt.set(p.pid, stGRt.get(p.pid) + 1)
+        if hit
+            p.goalBarsTo := bar_index - p.brkIdx
+            if p.retested
+                p.goalRes := 2
+                stGAft.set(p.pid, stGAft.get(p.pid) + 1)
+            else
+                p.goalRes := 1
+                stGDir.set(p.pid, stGDir.get(p.pid) + 1)
+                stGDays.set(p.pid, stGDays.get(p.pid) + p.goalBarsTo)
+        else if bar_index - p.brkIdx >= goalBars
+            p.goalRes := 3
+            stGNo.set(p.pid, stGNo.get(p.pid) + 1)
     p
 
 updateState(Pattern p, array<bool> fBull, array<bool> fBear, array<string> msgs) =>
@@ -1014,6 +1059,7 @@ updateState(Pattern p, array<bool> fBull, array<bool> fBear, array<string> msgs)
                 stSumR.set(p.pid, stSumR.get(p.pid) + p.rr)
             else if bar_index - p.brkIdx >= maxTradeBars
                 p.status := 5
+        trackGoal(p)
     p
 
 // ═══════════════════════════════════════════════════════════════════════════════════════════════
@@ -1031,7 +1077,10 @@ patColor(Pattern p) =>
 
 // Zichtbaar = er was een breakout-signaal, of de gebruiker wil ook patronen in vorming zien
 isVisible(Pattern p) =>
-    not na(p.brkIdx) or (formMode == "Actueel" and p.status == 0) or formMode == "Alles" or (formMode != "Uit" and p.regId == regCounter.get(0))
+    bool v = not na(p.brkIdx) or (formMode == "Actueel" and p.status == 0) or formMode == "Alles" or (formMode != "Uit" and p.regId == regCounter.get(0))
+    if not showFailed and p.status == 3
+        v := false
+    v
 
 statusText(Pattern p) =>
     string s = switch p.status
@@ -1053,7 +1102,15 @@ labelText(Pattern p) =>
         3 => "✗ stop geraakt"
         5 => "verlopen"
         => "laatste patroon · niet doorgebroken (" + p.reason + ")"
-    arrow + " " + PAT_NAMES.get(p.pid) + " · " + str.tostring(math.round(p.score)) + "\n" + tail
+    string g = ""
+    if not na(p.brkIdx)
+        string gp = "+" + str.tostring(goalPct, "#.#") + "%: "
+        g := switch p.goalRes
+            1 => "\n" + gp + "direct ✓ (" + str.tostring(p.goalBarsTo) + " d)"
+            2 => "\n" + gp + "na retest (" + str.tostring(p.goalBarsTo) + " d)"
+            3 => "\n" + gp + "niet gehaald"
+            => "\n" + gp + (p.retested ? "loopt · retest gehad" : "loopt · nog geen retest")
+    arrow + " " + PAT_NAMES.get(p.pid) + " · " + str.tostring(math.round(p.score)) + "\n" + tail + g
 
 tipText(Pattern p) =>
     string t = PAT_NAMES.get(p.pid) + "\nStatus: " + statusText(p) + "\nScore: " + str.tostring(p.score, "#.0") + (p.status == 0 ? " (voorlopig, zonder volume)" : "")
@@ -1130,6 +1187,9 @@ syncDrawing(Pattern p) =>
                 line.set_xy2(p.uLn, bar_index, lineVal(p.ux1, p.uy1, p.uSlope, bar_index))
             if not na(p.lLn)
                 line.set_xy2(p.lLn, bar_index, lineVal(p.lx1, p.ly1, p.lSlope, bar_index))
+        if p.goalRes != p.drawnGoal and not na(p.lbl)
+            label.set_text(p.lbl, labelText(p))
+            p.drawnGoal := p.goalRes
         if p.status != p.drawnStatus
             color c = patColor(p)
             string sty = p.status == 0 ? line.style_dotted : line.style_solid
@@ -1255,7 +1315,10 @@ if barstate.isconfirmed
         for i = pats.size() - 1 to 0
             Pattern p = pats.get(i)
             bool newest = p.regId == regCounter.get(0) and formMode != "Uit"
-            if p.gone or (not showFailed and (p.status == 3 or (p.status == 4 and not newest))) or (p.status == 4 and na(p.brkIdx) and formMode != "Alles" and not newest)
+            bool goalOpen = not na(p.brkIdx) and p.goalRes == 0
+            if not isVisible(p) and not na(p.lbl)
+                deleteDrawings(p)
+            if p.gone or (not showFailed and ((p.status == 3 and not goalOpen) or (p.status == 4 and not newest))) or (p.status == 4 and na(p.brkIdx) and formMode != "Alles" and not newest)
                 deleteDrawings(p)
                 pats.remove(i)
 
@@ -1263,7 +1326,8 @@ if barstate.isconfirmed
     while pats.size() > maxDrawn
         int rm = 0
         for i = 0 to pats.size() - 1
-            if pats.get(i).status >= 2
+            Pattern q = pats.get(i)
+            if q.status >= 2 and (na(q.brkIdx) or q.goalRes != 0)
                 rm := i
                 break
         deleteDrawings(pats.get(rm))
@@ -1275,6 +1339,12 @@ if barstate.isconfirmed
             syncDrawing(pats.get(i))
 
 plot(showEma ? emaVal : na, "EMA (trendfilter)", color = color.new(color.orange, 0), linewidth = 1)
+// Backtest-totalen in het Data Window (niet op de chart)
+plot(stBrk.sum(), "BT signalen", display = display.data_window)
+plot(stGDir.sum(), "BT doel direct (zonder retest)", display = display.data_window)
+plot(stGAft.sum(), "BT doel na retest", display = display.data_window)
+plot(stGNo.sum(), "BT doel niet gehaald", display = display.data_window)
+plot(stGRt.sum(), "BT signalen met retest", display = display.data_window)
 
 // Waarschuwing als de chart niet op 1D staat (de standaardinstellingen zijn daarop afgesteld)
 var label tfLbl = na
@@ -1340,7 +1410,7 @@ if useDynAlert and alertMsgs.size() > 0
 // 9. STATISTIEKENTABEL (alleen echt berekende waarden)
 // ═══════════════════════════════════════════════════════════════════════════════════════════════
 // Compacte tabel: alleen patronen die echt een signaal gaven, plus een totaalregel.
-var table statTbl = showTable ? table.new(tblPos, 6, N_PAT + 3, bgcolor = color.new(color.black, 30), frame_color = color.new(color.gray, 50), frame_width = 1, border_color = color.new(color.gray, 80), border_width = 1) : na
+var table statTbl = showTable ? table.new(tblPos, 9, N_PAT + 3, bgcolor = color.new(color.black, 30), frame_color = color.new(color.gray, 50), frame_width = 1, border_color = color.new(color.gray, 80), border_width = 1) : na
 
 fmtPct(int w, int l) =>
     w + l > 0 ? str.tostring(100.0 * w / (w + l), "#") + "%" : "–"
@@ -1352,7 +1422,7 @@ tCell(int col, int row, string txt, color bg) =>
     table.cell(statTbl, col, row, txt, text_color = color.white, bgcolor = bg, text_size = tblSz, text_halign = col == 0 ? text.align_left : text.align_center)
 
 if showTable and barstate.islast and not na(statTbl)
-    table.clear(statTbl, 0, 0, 5, N_PAT + 2)
+    table.clear(statTbl, 0, 0, 8, N_PAT + 2)
     color hc = color.new(color.gray, 45)
     tCell(0, 0, "Patroon", hc)
     tCell(1, 0, "Sig.", hc)
@@ -1360,6 +1430,15 @@ if showTable and barstate.islast and not na(statTbl)
     tCell(3, 0, "Win%", hc)
     tCell(4, 0, "R:R", hc)
     tCell(5, 0, "Gem.R", hc)
+    string gl = "+" + str.tostring(goalPct, "#.#") + "%"
+    if showBT
+        tCell(6, 0, gl + " direct", hc)
+        tCell(7, 0, gl + " na retest", hc)
+        tCell(8, 0, "niet " + gl, hc)
+    int tGD = 0
+    int tGA = 0
+    int tGN = 0
+    float tGDays = 0.0
     int row = 1
     int tBrk = 0
     int tWin = 0
@@ -1382,6 +1461,17 @@ if showTable and barstate.islast and not na(statTbl)
             tCell(3, row, fmtPct(w, l), na)
             tCell(4, row, fmtAvg(stSumRR.get(i), b), na)
             tCell(5, row, fmtAvg(stSumR.get(i), w + l), na)
+            if showBT
+                int gd = stGDir.get(i)
+                int ga = stGAft.get(i)
+                int gn = stGNo.get(i)
+                tGD += gd
+                tGA += ga
+                tGN += gn
+                tGDays += stGDays.get(i)
+                tCell(6, row, str.tostring(gd), na)
+                tCell(7, row, str.tostring(ga), na)
+                tCell(8, row, str.tostring(gn), na)
             row += 1
     if row == 1
         tCell(0, 1, "Nog geen signalen", na)
@@ -1392,6 +1482,13 @@ if showTable and barstate.islast and not na(statTbl)
         tCell(3, row, fmtPct(tWin, tLoss), hc)
         tCell(4, row, fmtAvg(tRR, tBrk), hc)
         tCell(5, row, fmtAvg(tR, tWin + tLoss), hc)
+        if showBT
+            int gAll = tGD + tGA + tGN
+            tCell(6, row, str.tostring(tGD) + (gAll > 0 ? " · " + str.tostring(100.0 * tGD / gAll, "#") + "%" : ""), hc)
+            tCell(7, row, str.tostring(tGA) + (gAll > 0 ? " · " + str.tostring(100.0 * tGA / gAll, "#") + "%" : ""), hc)
+            tCell(8, row, str.tostring(tGN) + (gAll > 0 ? " · " + str.tostring(100.0 * tGN / gAll, "#") + "%" : ""), hc)
+            if tGD > 0
+                tCell(6, row + 1, "gem. " + str.tostring(tGDays / tGD, "#") + " d", na)
     if lastSig.get(0) != ""
         tCell(0, row + 1, "Laatste: " + lastSig.get(0), na)
         tCell(1, row + 1, lastSig.get(1), na)
@@ -1445,6 +1542,19 @@ if showTable and barstate.islast and not na(statTbl)
 //                                     patronen met signalen. Sig. = signalen, ✓/✗ = target/stop geraakt,
 //                                     Win% = target vóór stop, R:R = gemiddelde geplande R:R,
 //                                     Gem.R = gemiddeld resultaat in R (target = +R:R, stop = −1R).
+//  9. Backtest: doel na breakout ..... meet per signaal of de koers het doel (standaard +10% vanaf de
+//                                     breakout-close, gemeten op de high) haalt ZONDER eerst de doorbroken
+//                                     lijn te retesten. Retest = een low na de breakoutdag die tot op
+//                                     "Retest-marge × ATR" bij de lijn komt (of eronder). Bij "Hoogste punt
+//                                     van het patroon" geldt dat niveau als lijn. Uitkomst per signaal:
+//                                       +10% direct     = doel gehaald, nog geen retest gehad
+//                                       +10% na retest  = eerst retest, daarna toch het doel
+//                                       niet +10%       = doel niet gehaald binnen "Max. bars"
+//                                     Signalen die nog lopen tellen (nog) niet mee. De totaalregel toont
+//                                     aantallen en percentages, plus het gemiddeld aantal dagen tot het
+//                                     doel bij een directe run. Raakt de high op dezelfde dag zowel de lijn
+//                                     als het doel, dan telt het als "na retest" (voorzichtig geteld).
+//                                     De totalen staan ook in het Data Window ("BT …").
 //
 //  GEVOELIGHEID TUNEN
 //  ──────────────────
