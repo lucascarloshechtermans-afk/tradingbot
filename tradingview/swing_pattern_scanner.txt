@@ -57,7 +57,10 @@
 //     trendlijn, target- en stoplijn) komt er pas bij de breakout-close. Standaard alleen bullish (long):
 //     daily close BOVEN het patroon. Patronen die NU in vorming zijn worden subtiel getoond (stippellijn,
 //     label "in vorming · breakout bij close > X"), zodat je ziet waar het signaal zou komen; mislukte
-//     formaties verdwijnen weer. Zet "Patronen in vorming tonen" op Uit voor een volledig schone chart.
+//     formaties verdwijnen weer. Het NIEUWSTE gevonden patroon blijft altijd zichtbaar (ook als het faalde)
+//     tot er een nieuwer patroon is, zodat er steeds een patroon op de chart staat. Alle patronen worden
+//     getoond (ook lage score of tegengestelde richting, met een notitie); de strenge filters gelden alleen
+//     voor het breakout-signaal. Zet "Patronen in vorming tonen" op Uit voor een volledig schone chart.
 //     De tabel toont onderaan het laatste signaal met datum, zodat je het in de historie terugvindt.
 // 17. Kwaliteitsfilters (een signaal komt er alleen als ALLES klopt):
 //     • daily close voorbij de neckline/trendlijn + buffer (optioneel: boven het hoogste punt van het patroon)
@@ -244,6 +247,7 @@ type Pattern
     float        topLvl      = na
     float        botLvl      = na
     bool         sigPlaced   = false
+    int          regId       = 0
     int          drawnStatus = -1
     array<int>   px
     array<float> py
@@ -268,6 +272,7 @@ var array<int>   stWin   = array.new<int>(N_PAT, 0)
 var array<int>   stLoss  = array.new<int>(N_PAT, 0)
 var array<float> stSumRR = array.new<float>(N_PAT, 0.0)
 var array<float> stSumR  = array.new<float>(N_PAT, 0.0)
+var array<int>    regCounter = array.from(0)        // volgnummer van het nieuwste gevonden patroon
 var array<string> lastSig = array.from("", "", "")   // [patroon, datum, prijs] van het laatste signaal
 var array<int>   sigStack = array.from(-1, 0, 0)       // [bar, aantal bull-labels, aantal bear-labels] om labels te stapelen
 
@@ -884,8 +889,10 @@ detInvCupHandle(array<Pivot> zzArr) =>
 // Registratie van een gedetecteerd patroon (scorefilter, één-per-type-regel, telling)
 registerPattern(Pattern p) =>
     bool added = false
-    if not na(p) and dirAllowed(p.dir)
-        if p.baseScore + 20.0 >= minScore
+    // Elk gevonden patroon wordt bijgehouden en getoond (ook lage score / andere richting);
+    // de strenge filters (score, richting, volume, trend, R:R) gelden pas voor het breakout-SIGNAAL.
+    if not na(p)
+        if not na(p.baseScore)
             // hoogste en laagste punt van het patroon zelf (zonder aanloop) voor de strenge breakoutmodus
             for j = 0 to p.px.size() - 1
                 if p.px.get(j) >= p.startIdx
@@ -905,6 +912,8 @@ registerPattern(Pattern p) =>
                             o.reason := "vervangen"
             if not evolve
                 stDet.set(p.pid, stDet.get(p.pid) + 1)
+            regCounter.set(0, regCounter.get(0) + 1)
+            p.regId := regCounter.get(0)
             pats.push(p)
             added := true
     added
@@ -1022,7 +1031,7 @@ patColor(Pattern p) =>
 
 // Zichtbaar = er was een breakout-signaal, of de gebruiker wil ook patronen in vorming zien
 isVisible(Pattern p) =>
-    not na(p.brkIdx) or (formMode == "Actueel" and p.status == 0) or formMode == "Alles"
+    not na(p.brkIdx) or (formMode == "Actueel" and p.status == 0) or formMode == "Alles" or (formMode != "Uit" and p.regId == regCounter.get(0))
 
 statusText(Pattern p) =>
     string s = switch p.status
@@ -1038,12 +1047,12 @@ labelText(Pattern p) =>
     string arrow = p.dir == 1 ? "▲" : p.dir == -1 ? "▼" : "▲▼"
     float trigLvl = p.dir == -1 ? (p.hasL ? lineVal(p.lx1, p.ly1, p.lSlope, bar_index) : na) : (p.hasU ? lineVal(p.ux1, p.uy1, p.uSlope, bar_index) : na)
     string tail = switch p.status
-        0 => "in vorming · breakout bij close " + (p.dir == -1 ? "< " : "> ") + str.tostring(trigLvl, format.mintick)
+        0 => "in vorming · breakout bij close " + (p.dir == -1 ? "< " : "> ") + str.tostring(trigLvl, format.mintick) + (not dirAllowed(p.dir) ? "\n(geen signaal: andere richting)" : p.baseScore + 20.0 < minScore ? "\n(score te laag voor signaal)" : "")
         1 => "BREAKOUT · R:R " + str.tostring(p.rr, "#.#")
         2 => "✓ target geraakt"
         3 => "✗ stop geraakt"
         5 => "verlopen"
-        => "gefaald: " + p.reason
+        => "laatste patroon · niet doorgebroken (" + p.reason + ")"
     arrow + " " + PAT_NAMES.get(p.pid) + " · " + str.tostring(math.round(p.score)) + "\n" + tail
 
 tipText(Pattern p) =>
@@ -1245,7 +1254,8 @@ if barstate.isconfirmed
     if pats.size() > 0
         for i = pats.size() - 1 to 0
             Pattern p = pats.get(i)
-            if p.gone or (not showFailed and (p.status == 3 or p.status == 4)) or (p.status == 4 and na(p.brkIdx) and formMode != "Alles")
+            bool newest = p.regId == regCounter.get(0) and formMode != "Uit"
+            if p.gone or (not showFailed and (p.status == 3 or (p.status == 4 and not newest))) or (p.status == 4 and na(p.brkIdx) and formMode != "Alles" and not newest)
                 deleteDrawings(p)
                 pats.remove(i)
 
