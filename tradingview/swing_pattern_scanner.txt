@@ -53,9 +53,12 @@
 //     voorbij het patroon (nooit intraday). Standaard: pivots 5/5 (swing na 1 week bevestigd),
 //     tolerantie 0.5×ATR, min. hoogte 2.0×ATR, max. 60 dagen in vorming, timeout 80 dagen na breakout,
 //     vlag ≤ 25 dagen met stok ≤ 20 dagen, cup ≥ 35 dagen. Andere timeframe → waarschuwingslabel.
-// 16. ALLEEN SIGNALEN: patronen in vorming worden standaard niet getekend. Pas bij de breakout-close
-//     verschijnt een signaallabel op die dag (▲ onder de candle / ▼ erboven), met de neckline/trendlijn,
-//     target- en stoplijn. Standaard alleen bullish (long): daily close BOVEN het patroon.
+// 16. SIGNALEN ALLEEN BIJ BREAKOUT: een signaal (label ▲ onder de candle / ▼ erboven, met neckline/
+//     trendlijn, target- en stoplijn) komt er pas bij de breakout-close. Standaard alleen bullish (long):
+//     daily close BOVEN het patroon. Patronen die NU in vorming zijn worden subtiel getoond (stippellijn,
+//     label "in vorming · breakout bij close > X"), zodat je ziet waar het signaal zou komen; mislukte
+//     formaties verdwijnen weer. Zet "Patronen in vorming tonen" op Uit voor een volledig schone chart.
+//     De tabel toont onderaan het laatste signaal met datum, zodat je het in de historie terugvindt.
 // 17. Kwaliteitsfilters (een signaal komt er alleen als ALLES klopt):
 //     • daily close voorbij de neckline/trendlijn + buffer (optioneel: boven het hoogste punt van het patroon)
 //     • kwaliteitsscore ≥ 50 · breakoutvolume > 1.2 × gemiddeld volume (20 dagen)
@@ -128,7 +131,7 @@ enRect = input.bool(true, "Rectangle (bullish & bearish breakout)", group = GRP_
 enCup  = input.bool(true, "Cup & Handle", group = GRP_CONT)
 enICup = input.bool(true, "Inverse Cup & Handle", group = GRP_CONT)
 
-showForming = input.bool(false, "Patronen in vorming tonen (uit = alleen signaal bij breakout)", group = GRP_VIS)
+formMode    = input.string("Actueel", "Patronen in vorming tonen", options = ["Uit", "Actueel", "Alles"], tooltip = "Uit: alleen signalen bij een breakout (daily close). Actueel: ook de patronen die NU in vorming zijn (stippellijn + breakoutniveau), mislukte formaties verdwijnen. Alles: ook mislukte formaties blijven grijs staan.", group = GRP_VIS)
 showKeyLines = input.bool(true, "Neckline / trendlijn tekenen bij signaal", group = GRP_VIS)
 showOutline = input.bool(false, "Patroonomtrek (zigzag) tekenen bij signaal", group = GRP_VIS)
 showTS      = input.bool(true, "Target- en stoplijn tekenen", group = GRP_VIS)
@@ -265,6 +268,7 @@ var array<int>   stWin   = array.new<int>(N_PAT, 0)
 var array<int>   stLoss  = array.new<int>(N_PAT, 0)
 var array<float> stSumRR = array.new<float>(N_PAT, 0.0)
 var array<float> stSumR  = array.new<float>(N_PAT, 0.0)
+var array<string> lastSig = array.from("", "", "")   // [patroon, datum, prijs] van het laatste signaal
 var array<int>   sigStack = array.from(-1, 0, 0)       // [bar, aantal bull-labels, aantal bear-labels] om labels te stapelen
 
 // Series die elke bar berekend moeten worden (globaal, nooit conditioneel)
@@ -953,6 +957,9 @@ breakoutPattern(Pattern p, int bdir, float lvl, float trig, array<bool> fBull, a
             fBear.set(p.pid, true)
         string m = syminfo.ticker + " (" + timeframe.period + "): " + PAT_NAMES.get(p.pid) + " " + (bdir == 1 ? "BULLISH ▲" : "BEARISH ▼") + " breakout @ " + str.tostring(close, format.mintick) + " | Target: " + str.tostring(tgt, format.mintick) + " | Stop: " + str.tostring(stp, format.mintick) + " | R:R " + str.tostring(p.rr, "#.##") + " | Score: " + str.tostring(math.round(p.score))
         msgs.push(m)
+        lastSig.set(0, PAT_NAMES.get(p.pid) + (bdir == 1 ? " ▲" : " ▼"))
+        lastSig.set(1, str.format_time(time, "dd-MM-yyyy", syminfo.timezone))
+        lastSig.set(2, str.tostring(close, format.mintick))
     p
 
 updateState(Pattern p, array<bool> fBull, array<bool> fBear, array<string> msgs) =>
@@ -1007,13 +1014,15 @@ updateState(Pattern p, array<bool> fBull, array<bool> fBear, array<string> msgs)
 // ═══════════════════════════════════════════════════════════════════════════════════════════════
 patColor(Pattern p) =>
     color c = p.dir == 1 ? colBull : p.dir == -1 ? colBear : colNeu
+    if p.status == 0
+        c := color.new(c, 45)
     if p.status == 3 or p.status == 4
         c := colFail
     c
 
 // Zichtbaar = er was een breakout-signaal, of de gebruiker wil ook patronen in vorming zien
 isVisible(Pattern p) =>
-    showForming or not na(p.brkIdx)
+    not na(p.brkIdx) or (formMode == "Actueel" and p.status == 0) or formMode == "Alles"
 
 statusText(Pattern p) =>
     string s = switch p.status
@@ -1027,8 +1036,9 @@ statusText(Pattern p) =>
 
 labelText(Pattern p) =>
     string arrow = p.dir == 1 ? "▲" : p.dir == -1 ? "▼" : "▲▼"
+    float trigLvl = p.dir == -1 ? (p.hasL ? lineVal(p.lx1, p.ly1, p.lSlope, bar_index) : na) : (p.hasU ? lineVal(p.ux1, p.uy1, p.uSlope, bar_index) : na)
     string tail = switch p.status
-        0 => "in vorming"
+        0 => "in vorming · breakout bij close " + (p.dir == -1 ? "< " : "> ") + str.tostring(trigLvl, format.mintick)
         1 => "BREAKOUT · R:R " + str.tostring(p.rr, "#.#")
         2 => "✓ target geraakt"
         3 => "✗ stop geraakt"
@@ -1106,6 +1116,7 @@ syncDrawing(Pattern p) =>
         if p.status >= 1 and not na(p.brkIdx) and p.brkIdx == bar_index
             placeSignal(p)
         if p.status == 0
+            label.set_text(p.lbl, labelText(p))
             if not na(p.uLn)
                 line.set_xy2(p.uLn, bar_index, lineVal(p.ux1, p.uy1, p.uSlope, bar_index))
             if not na(p.lLn)
@@ -1234,7 +1245,7 @@ if barstate.isconfirmed
     if pats.size() > 0
         for i = pats.size() - 1 to 0
             Pattern p = pats.get(i)
-            if p.gone or (not showFailed and (p.status == 3 or p.status == 4)) or (p.status == 4 and na(p.brkIdx) and not showForming)
+            if p.gone or (not showFailed and (p.status == 3 or p.status == 4)) or (p.status == 4 and na(p.brkIdx) and formMode != "Alles")
                 deleteDrawings(p)
                 pats.remove(i)
 
@@ -1371,6 +1382,10 @@ if showTable and barstate.islast and not na(statTbl)
         tCell(3, row, fmtPct(tWin, tLoss), hc)
         tCell(4, row, fmtAvg(tRR, tBrk), hc)
         tCell(5, row, fmtAvg(tR, tWin + tLoss), hc)
+    if lastSig.get(0) != ""
+        tCell(0, row + 1, "Laatste: " + lastSig.get(0), na)
+        tCell(1, row + 1, lastSig.get(1), na)
+        tCell(4, row + 1, "@ " + lastSig.get(2), na)
 
 // ═══════════════════════════════════════════════════════════════════════════════════════════════
 //  UITLEG VAN ALLE INPUTS
@@ -1410,9 +1425,9 @@ if showTable and barstate.islast and not na(statTbl)
 //  4/5. Patroon-toggles ............. elk patroon afzonderlijk aan/uit, per categorie gegroepeerd.
 //  6. Weergave ...................... omtrek, gefaalde patronen tonen, max. aantal patronen (tekenlimiet),
 //                                     labelgrootte, kleuren (bullish/bearish/neutraal/gefaald/stop), EMA-plot,
-//                                     waarschuwingslabel als de chart niet op 1D staat. Standaard alleen
-//                                     signalen bij breakout; "Patronen in vorming tonen" laat ook de
-//                                     formaties zien die nog niet uitgebroken zijn.
+//                                     waarschuwingslabel als de chart niet op 1D staat.
+//                                     "Patronen in vorming tonen": Uit (alleen signalen) / Actueel (ook de
+//                                     lopende patronen met hun breakoutniveau) / Alles (ook mislukte, grijs).
 //  7. Alerts ........................ dynamische alert() aan/uit. Voor de alertcondition-meldingen: maak
 //                                     een alert aan op deze indicator en kies het gewenste patroon.
 //                                     Kies voor beide types bij voorkeur "Once Per Bar Close".
