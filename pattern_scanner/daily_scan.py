@@ -36,6 +36,12 @@ def load(sym):
     q = d["indicators"]["quote"][0]
     rows = [(t, o, h, l, c, v) for t, o, h, l, c, v in zip(d["timestamp"], q["open"], q["high"], q["low"], q["close"], q["volume"])
             if None not in (o, h, l, c, v)]
+    # Alleen bevestigde daily closes (zoals barstate.isconfirmed in Pine): laat de bar van een
+    # handelsdag die nog loopt weg.
+    meta = d.get("meta", {})
+    per = meta.get("currentTradingPeriod", {}).get("regular", {})
+    if rows and per and meta.get("regularMarketTime", 0) < per.get("end", 0) and rows[-1][0] >= per.get("start", 0):
+        rows = rows[:-1]
     dates = [datetime.datetime.fromtimestamp(r[0], datetime.UTC).date() for r in rows]
     return dates, [[r[k] for r in rows] for k in range(1, 6)]
 
